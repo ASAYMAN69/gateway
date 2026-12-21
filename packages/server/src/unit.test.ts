@@ -4,13 +4,17 @@ import type OpenAI from "openai";
 import {
   anthropicRequestToOpenAI,
   anthropicResponseToOpenAI,
+  extractSubProvider,
   loadConfig,
   openAIRequestToAnthropic,
   openAIResponseToAnthropic,
   resolveTarget,
   streamOpenAIToAnthropicSSE,
+  type CachedModel,
+  type UnifiedModelsCatalog,
 } from "@gateway/shared";
 import { createApp } from "./app.js";
+import { DEFAULT_MODEL_REFRESH_INTERVAL_MS, ModelCache } from "./services/modelCache.js";
 
 describe("gateway config and routing", () => {
   it("resolves default provider and prefix overrides", () => {
@@ -185,7 +189,7 @@ describe("protocol translators", () => {
 describe("HTTP endpoints (offline)", () => {
   it("serves /health, enforces optional auth, and counts tokens", async () => {
     const cfg = loadConfig({ GATEWAY_API_KEY: "secret-123" });
-    const app = createApp(cfg);
+    const app = createApp(cfg, { startModelCache: false });
     const server = await new Promise<import("node:http").Server>((resolve) => {
       const s = app.listen(0, "127.0.0.1", () => resolve(s));
     });
@@ -218,6 +222,111 @@ describe("HTTP endpoints (offline)", () => {
       const countJson = (await authed.json()) as { input_tokens: number };
       assert.ok(countJson.input_tokens > 0);
     } finally {
+      server.close();
+    }
+  });
+
+  it("caches all enabled providers on a 30s loop and serves /models without on-flight API calls", async () => {
+    const cfg = loadConfig({
+      ANTHROPIC_API_KEY: "sk-ant-test",
+      OPENAI_API_KEY: "sk-openai-test",
+    });
+
+    let fetchCount = 0;
+    const cache = new ModelCache(cfg, {
+      refreshIntervalMs: 30_000,
+      fetcher: async (provider): Promise<CachedModel[]> => {
+        fetchCount += 1;
+        if (provider.id === "kilo") {
+          return [
+            {
+              provider: "kilo",
+              subProvider: extractSubProvider("kilo", "openai/gpt-6.3-astra"),
+              id: "openai/gpt-6.3-astra",
+              name: "OpenAI: GPT-6.3 Astra",
+              fullId: "kilo/openai/gpt-6.3-astra",
+              created: 1700000000,
+              ownedBy: "openai",
+            },
+            {
+              provider: "kilo",
+              subProvider: extractSubProvider("kilo", "anthropic/claude-opus-5.5"),
+              id: "anthropic/claude-opus-5.5",
+              name: "Anthropic: Claude Opus 5.5",
+              fullId: "kilo/anthropic/claude-opus-5.5",
+              created: 1700000001,
+              ownedBy: "anthropic",
+            },
+          ];
+        }
+        if (provider.id === "anthropic") {
+          return [
+            {
+              provider: "anthropic",
+              subProvider: extractSubProvider("anthropic", "claude-sonnet-4-20250514"),
+              id: "claude-sonnet-4-20250514",
+              name: "Claude Sonnet 4",
+              fullId: "anthropic/claude-sonnet-4-20250514",
+              created: 1700000002,
+              ownedBy: "anthropic",
+            },
+          ];
+        }
+        if (provider.id === "openai") {
+          throw new Error("Simulated upstream failure");
+        }
+        return [];
+      },
+    });
+
+    assert.equal(DEFAULT_MODEL_REFRESH_INTERVAL_MS, 30_000);
+    await cache.refreshAll();
+    const initialFetches = fetchCount;
+    assert.equal(initialFetches, 3);
+
+    const app = createApp(cfg, { modelCache: cache, startModelCache: false });
+    const server = await new Promise<import("node:http").Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const url = `http://127.0.0.1:${addr.port}`;
+
+      // Hit /models multiple times and verify no extra upstream calls occur
+      const catalogRes = await fetch(`${url}/models`);
+      assert.equal(catalogRes.status, 200);
+      const catalog = (await catalogRes.json()) as UnifiedModelsCatalog;
+      assert.equal(catalog.refreshIntervalMs, 30_000);
+      assert.equal(catalog.total, 3);
+
+      const kiloStatus = catalog.providers.find((p) => p.id === "kilo");
+      assert.deepEqual(kiloStatus?.subProviders, ["anthropic", "openai"]);
+
+      const openaiStatus = catalog.providers.find((p) => p.id === "openai");
+      assert.equal(openaiStatus?.lastError, "Simulated upstream failure");
+
+      const claudeDirect = catalog.models.find(
+        (m) => m.provider === "anthropic" && m.id === "claude-sonnet-4-20250514"
+      );
+      assert.equal(claudeDirect?.subProvider, null);
+
+      const filteredRes = await fetch(`${url}/v1/models/catalog?provider=kilo&subProvider=anthropic`);
+      assert.equal(filteredRes.status, 200);
+      const filtered = (await filteredRes.json()) as UnifiedModelsCatalog;
+      assert.equal(filtered.total, 1);
+      assert.equal(filtered.models[0]?.id, "anthropic/claude-opus-5.5");
+
+      const allOpenAIRes = await fetch(`${url}/v1/models?provider=all`);
+      assert.equal(allOpenAIRes.status, 200);
+      const allOpenAI = (await allOpenAIRes.json()) as { data: Array<{ id: string }> };
+      assert.equal(allOpenAI.data.length, 3);
+
+      // Confirm requests served purely from memory
+      assert.equal(fetchCount, initialFetches);
+    } finally {
+      cache.stop();
       server.close();
     }
   });
