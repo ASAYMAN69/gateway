@@ -9,6 +9,46 @@ export function isAnthropicRequest(req: Request): boolean {
   );
 }
 
+export function extractGatewayToken(req: Request): string {
+  const authHeader = req.headers.authorization;
+  const bearerMatch = authHeader ? /^bearer\s+(.+)$/i.exec(authHeader.trim()) : null;
+  const bearer = bearerMatch?.[1]?.trim() || "";
+  const xApiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
+  return bearer || xApiKey;
+}
+
+export function isGatewayAuthorized(req: Request, config: GatewayConfig): boolean {
+  const allowedKeys = new Set(
+    config.gatewayApiKeys?.length
+      ? config.gatewayApiKeys
+      : config.gatewayApiKey
+        ? [config.gatewayApiKey]
+        : []
+  );
+  if (allowedKeys.size === 0) return true;
+  const token = extractGatewayToken(req);
+  return Boolean(token && allowedKeys.has(token));
+}
+
+export function attachDisconnectAbort(res: Response): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableFinished) {
+      controller.abort();
+    }
+  };
+  res.on("close", onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res.off("close", onClose);
+    },
+  };
+}
+
 export function sendUpstreamError(
   req: Request,
   res: Response,
@@ -25,7 +65,16 @@ export function sendUpstreamError(
 
   if (res.headersSent) {
     if (!res.writableEnded) {
-      res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`);
+      if (isAnthropicRequest(req)) {
+        res.write(
+          `event: error\ndata: ${JSON.stringify({
+            type: "error",
+            error: { type: "api_error", message },
+          })}\n\n`
+        );
+      } else {
+        res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`);
+      }
       res.end();
     }
     return;
@@ -35,7 +84,12 @@ export function sendUpstreamError(
     res.status(status).json({
       type: "error",
       error: {
-        type: status === 401 ? "authentication_error" : "api_error",
+        type:
+          status === 401
+            ? "authentication_error"
+            : status === 400
+              ? "invalid_request_error"
+              : "api_error",
         message,
       },
     });
@@ -45,33 +99,20 @@ export function sendUpstreamError(
   res.status(status).json({
     error: {
       message,
-      type: status === 401 ? "authentication_error" : "upstream_error",
+      type:
+        status === 401
+          ? "authentication_error"
+          : status === 400
+            ? "invalid_request_error"
+            : "upstream_error",
       code: anyErr?.error?.code ?? null,
     },
   });
 }
 
 export function createAuthMiddleware(config: GatewayConfig) {
-  const allowedKeys = new Set(
-    config.gatewayApiKeys?.length
-      ? config.gatewayApiKeys
-      : config.gatewayApiKey
-        ? [config.gatewayApiKey]
-        : []
-  );
-
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (allowedKeys.size === 0) {
-      next();
-      return;
-    }
-
-    const authHeader = req.headers.authorization;
-    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const xApiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
-    const token = bearer || xApiKey;
-
-    if (!token || !allowedKeys.has(token)) {
+    if (!isGatewayAuthorized(req, config)) {
       sendUpstreamError(req, res, { status: 401, message: "Invalid gateway API key" }, 401);
       return;
     }
@@ -86,7 +127,7 @@ export function ensureProviderActive(
   providerId: ProviderId,
   validationResults?: Map<ProviderId, ProviderValidationResult>
 ): boolean {
-  if (!validationResults) return true;
+  if (!validationResults || validationResults.size === 0) return true;
   const result = validationResults.get(providerId);
   if (!result || result.active) return true;
 

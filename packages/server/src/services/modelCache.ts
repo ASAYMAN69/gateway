@@ -1,6 +1,7 @@
 import {
   createAnthropicClient,
   extractSubProvider,
+  resolveRuntimeApiKey,
   type CachedModel,
   type GatewayConfig,
   type ProviderCatalogStatus,
@@ -12,7 +13,10 @@ import {
 
 export const DEFAULT_MODEL_REFRESH_INTERVAL_MS = 30_000;
 
-export type ProviderModelsFetcher = (provider: ProviderConfig) => Promise<CachedModel[]>;
+export type ProviderModelsFetcher = (
+  provider: ProviderConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+) => Promise<CachedModel[]>;
 
 interface ProviderCacheEntry {
   models: CachedModel[];
@@ -32,6 +36,8 @@ interface RawModelItem {
   created?: number;
   owned_by?: string;
   context_length?: number;
+  context_window?: number;
+  max_context_length?: number;
   max_completion_tokens?: number;
   max_tokens?: number;
   supported_parameters?: string[];
@@ -44,16 +50,16 @@ interface RawModelItem {
 }
 
 export async function defaultFetchProviderModels(
-  provider: ProviderConfig
+  provider: ProviderConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
 ): Promise<CachedModel[]> {
   if (provider.type === "anthropic") {
-    if (!provider.apiKey) return [];
-    const client = createAnthropicClient(provider);
-    const page = await client.models.list();
-    return page.data.map((m) => {
+    const client = createAnthropicClient(provider, validationResults);
+    const models: CachedModel[] = [];
+    for await (const m of client.models.list()) {
       const subProvider = extractSubProvider(provider.id, m.id);
       const raw = m as unknown as { max_tokens?: number; max_input_tokens?: number };
-      return {
+      models.push({
         provider: provider.id,
         subProvider,
         id: m.id,
@@ -63,15 +69,16 @@ export async function defaultFetchProviderModels(
         ownedBy: provider.id,
         contextLength: raw.max_input_tokens ?? null,
         maxOutputTokens: raw.max_tokens ?? null,
-      };
-    });
+      });
+    }
+    return models;
   }
 
-  const key = provider.apiKey || (provider.anonymousFallback ? "anonymous" : "");
+  const key = resolveRuntimeApiKey(provider, validationResults);
   const headers: Record<string, string> = {
     ...(provider.defaultHeaders ?? {}),
   };
-  if (key) {
+  if (key && key !== "missing") {
     headers.Authorization = `Bearer ${key}`;
   }
 
@@ -99,7 +106,12 @@ export async function defaultFetchProviderModels(
     const id = String(m.id ?? "");
     const ownedBy = m.owned_by || provider.id;
     const subProvider = extractSubProvider(provider.id, id, ownedBy);
-    const contextLength = m.context_length ?? m.top_provider?.context_length ?? null;
+    const contextLength =
+      m.context_length ??
+      m.top_provider?.context_length ??
+      m.context_window ??
+      m.max_context_length ??
+      null;
     const maxOutputTokens =
       m.top_provider?.max_completion_tokens ?? m.max_completion_tokens ?? m.max_tokens ?? null;
 
@@ -204,9 +216,13 @@ export class ModelCache {
     return isProviderEnabled(provider);
   }
 
-  async refreshAll(): Promise<void> {
+  async refreshAll(options?: { force?: boolean }): Promise<void> {
     if (this.inFlight) {
-      return this.inFlight;
+      if (options?.force) {
+        await this.inFlight;
+      } else {
+        return this.inFlight;
+      }
     }
 
     this.inFlight = (async () => {
@@ -222,7 +238,7 @@ export class ModelCache {
             lastError: null,
           };
           try {
-            const models = await this.fetcher(provider);
+            const models = await this.fetcher(provider, this.validationResults);
             this.entries.set(provider.id, {
               models,
               lastUpdatedAt: new Date().toISOString(),

@@ -164,11 +164,53 @@ export async function defaultProbeProviderCredential(
       reason: `Server unavailable on /chat/completions (HTTP ${authRes.status})`,
     };
   }
-  if (authRes.status === 401 || authRes.status === 403) {
+  if (authRes.status === 401 || authRes.status === 402 || authRes.status === 403) {
     return {
       reachable: true,
       authenticated: false,
-      reason: `Authentication rejected on /chat/completions (HTTP ${authRes.status})`,
+      reason: `Authentication/billing rejected on /chat/completions (HTTP ${authRes.status})`,
+    };
+  }
+
+  let bodyText = "";
+  try {
+    bodyText = (await authRes.text()).toLowerCase();
+  } catch {
+    bodyText = "";
+  }
+
+  if (authRes.status === 404 && !bodyText.includes("model_not_found")) {
+    return {
+      reachable: true,
+      authenticated: false,
+      reason: "Chat completions endpoint returned HTTP 404",
+    };
+  }
+
+  const authRejectionHints = [
+    "invalid_token",
+    "invalid_api_key",
+    "invalid api key",
+    "unauthorized",
+    "authentication",
+    "missing bearer",
+  ];
+  if (
+    (authRes.status === 400 || authRes.status === 422) &&
+    authRejectionHints.some((hint) => bodyText.includes(hint))
+  ) {
+    return {
+      reachable: true,
+      authenticated: false,
+      reason: `Authentication rejected in error body (HTTP ${authRes.status})`,
+    };
+  }
+
+  if (!authRes.ok && authRes.status !== 400 && authRes.status !== 422 && authRes.status !== 404 && authRes.status !== 429) {
+    return {
+      reachable: true,
+      authenticated: false,
+      reason: `Unexpected status HTTP ${authRes.status}`,
     };
   }
 
@@ -234,10 +276,6 @@ export async function validateProvider(
 
     wasReachable = true;
     if (outcome.authenticated) {
-      // Persist effective runtime credential when anonymous auth succeeded
-      if (attempt.mode === "anonymous") {
-        provider.apiKey = "anonymous";
-      }
       return {
         id: provider.id,
         name: provider.name,

@@ -644,9 +644,164 @@ describe("HTTP endpoints (offline)", () => {
 
       const catalogAfter = await cache.getCatalog();
       assert.equal(catalogAfter.total, 2);
+
+      // Unauthenticated /health hides provider internals when gateway keys are set; lowercase bearer works
+      const unauthHealth = await fetch(`${url}/health`);
+      const unauthHealthJson = (await unauthHealth.json()) as { providers?: unknown };
+      assert.equal(unauthHealthJson.providers, undefined);
+
+      const authedHealth = await fetch(`${url}/health`, {
+        headers: { Authorization: "bearer key-alpha" },
+      });
+      const authedHealthJson = (await authedHealth.json()) as { providers?: unknown[] };
+      assert.ok(Array.isArray(authedHealthJson.providers));
+
+      // No wildcard CORS by default
+      assert.equal(unauthHealth.headers.get("access-control-allow-origin"), null);
+
+      // Malformed model ID & missing request bodies return 400 (not 500)
+      const badModel = await fetch(`${url}/v1/models/%E0%A4%A`, {
+        headers: { Authorization: "Bearer key-alpha" },
+      });
+      assert.equal(badModel.status, 400);
+
+      const badChat = await fetch(`${url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer key-alpha", "content-type": "application/json" },
+        body: JSON.stringify({ model: "kilo-auto/free" }),
+      });
+      assert.equal(badChat.status, 400);
+
+      const badComp = await fetch(`${url}/v1/completions`, {
+        method: "POST",
+        headers: { Authorization: "Bearer key-alpha" },
+      });
+      assert.equal(badComp.status, 400);
     } finally {
       cache.stop();
       server.close();
     }
+  });
+
+  it("fixes parallel tool_result coalescing, interleaved SSE tool calls, sub-provider edge cases, and key preservation", async () => {
+    // 1. Consecutive tool messages coalesce into one user turn (no consecutive user messages)
+    const anth = openAIRequestToAnthropic(
+      {
+        model: "claude-sonnet-4",
+        messages: [
+          { role: "user", content: "Check weather" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "c1", type: "function", function: { name: "w", arguments: "{\"c\":\"NYC\"}" } },
+              { id: "c2", type: "function", function: { name: "w", arguments: "{\"c\":\"LA\"}" } },
+            ],
+          },
+          { role: "tool", tool_call_id: "c1", content: "70F" },
+          { role: "tool", tool_call_id: "c2", content: "80F" },
+          { role: "user", content: "Compare" },
+        ],
+      },
+      "claude-sonnet-4"
+    );
+    assert.equal(anth.messages.length, 3);
+    assert.equal(anth.messages[2]?.role, "user");
+    assert.ok(Array.isArray(anth.messages[2]?.content));
+    assert.equal((anth.messages[2]?.content as unknown[]).length, 3);
+
+    // 2. Interleaved tool_call deltas don't stop block 0 prematurely
+    async function* interleavedChunks(): AsyncIterable<OpenAI.Chat.ChatCompletionChunk> {
+      yield {
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "kilo-auto/free",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: "t0", type: "function", function: { name: "fn0", arguments: "{\"a\":" } }],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      };
+      yield {
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "kilo-auto/free",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 1, id: "t1", type: "function", function: { name: "fn1", arguments: "{\"b\":" } }],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      };
+      yield {
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "kilo-auto/free",
+        choices: [
+          {
+            index: 0,
+            delta: { tool_calls: [{ index: 0, function: { arguments: "1}" } }] },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      };
+      yield {
+        id: "c1",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "kilo-auto/free",
+        choices: [
+          {
+            index: 0,
+            delta: { tool_calls: [{ index: 1, function: { arguments: "2}" } }] },
+            finish_reason: "tool_calls",
+            logprobs: null,
+          },
+        ],
+      };
+    }
+
+    const sseEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
+    await streamOpenAIToAnthropicSSE(interleavedChunks(), "kilo-auto/free", (event, data) => {
+      sseEvents.push({ event, data: data as Record<string, unknown> });
+    });
+    const firstStopPos = sseEvents.findIndex((e) => e.event === "content_block_stop");
+    const lastDeltaPos = sseEvents.map((e) => e.event).lastIndexOf("content_block_delta");
+    assert.ok(firstStopPos > lastDeltaPos, "Tool blocks must not stop before interleaved deltas finish");
+
+    // 3. extractSubProvider edge cases
+    assert.equal(extractSubProvider("gemini", "models/gemini-2.5-flash"), null);
+    assert.equal(extractSubProvider("openai", "gpt-4o", "openai-internal"), null);
+
+    // 4. Case-insensitive DEFAULT_PROVIDER & preserved original apiKey on anonymous fallback
+    const cfg = loadConfig({
+      DEFAULT_PROVIDER: " KILO ",
+      KILO_API_KEY: "orig-secret",
+      KILO_ANONYMOUS_FALLBACK: "true",
+      OPENROUTER_API_KEY: "sk-or-test",
+    });
+    assert.equal(cfg.defaultProvider, "kilo");
+    assert.equal(resolveTarget(cfg, "openrouter/free").provider.id, "kilo");
+
+    await validateAllProviders(cfg, {
+      probe: async (p, cred) =>
+        p.id === "kilo" && cred === "anonymous"
+          ? { reachable: true, authenticated: true, reason: "anon ok" }
+          : { reachable: true, authenticated: false, reason: "401" },
+    });
+    assert.equal(cfg.providers.kilo.apiKey, "orig-secret");
   });
 });

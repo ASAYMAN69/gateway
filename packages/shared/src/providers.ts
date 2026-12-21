@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import type { GatewayConfig, ProviderConfig, ProviderId } from "./config.js";
+import type { ProviderValidationResult } from "./models.js";
 
 export interface ResolvedTarget {
   provider: ProviderConfig;
@@ -41,8 +42,10 @@ export function resolveTarget(
     const rest = rawModel.slice(slashIdx + 1);
     if (KNOWN_PROVIDERS.has(prefix) && rest) {
       const providerCfg = config.providers[prefix];
-      // Avoid hijacking Kilo model IDs like "openrouter/free" if OpenRouter isn't configured
-      if (prefix === "kilo" || Boolean(providerCfg.apiKey)) {
+      const isKiloOpenRouterFree =
+        prefix === "openrouter" && rest === "free" && config.defaultProvider === "kilo";
+      // Avoid hijacking Kilo model IDs like "openrouter/free"
+      if (!isKiloOpenRouterFree && (prefix === "kilo" || Boolean(providerCfg.apiKey))) {
         return { provider: providerCfg, model: rest, pinned: true };
       }
     }
@@ -56,21 +59,45 @@ export function resolveTarget(
   };
 }
 
-export function createOpenAIClient(provider: ProviderConfig, apiKeyOverride?: string): OpenAI {
-  const apiKey =
-    apiKeyOverride ?? (provider.apiKey || (provider.anonymousFallback ? "anonymous" : "missing"));
+export function resolveRuntimeApiKey(
+  provider: ProviderConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>,
+  apiKeyOverride?: string
+): string {
+  if (apiKeyOverride !== undefined) return apiKeyOverride;
+  if (validationResults?.get(provider.id)?.authMode === "anonymous") {
+    return "anonymous";
+  }
+  return provider.apiKey || (provider.anonymousFallback ? "anonymous" : "missing");
+}
+
+export function createOpenAIClient(
+  provider: ProviderConfig,
+  apiKeyOverride?: string,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): OpenAI {
+  const apiKey = resolveRuntimeApiKey(provider, validationResults, apiKeyOverride);
   return new OpenAI({
     apiKey,
     baseURL: provider.baseURL,
     defaultHeaders: provider.defaultHeaders,
+    maxRetries: 0,
   });
 }
 
-export function createAnthropicClient(provider: ProviderConfig): Anthropic {
+export function createAnthropicClient(
+  provider: ProviderConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): Anthropic {
+  const apiKey =
+    validationResults?.get(provider.id)?.authMode === "anonymous"
+      ? "anonymous"
+      : provider.apiKey || "missing";
   return new Anthropic({
-    apiKey: provider.apiKey || "missing",
+    apiKey,
     baseURL: provider.baseURL,
     defaultHeaders: provider.defaultHeaders,
+    maxRetries: 0,
   });
 }
 
@@ -125,13 +152,20 @@ function getRetryDelayMs(err: unknown, attempt: number): number {
 export async function withOpenAIProvider<T>(
   provider: ProviderConfig,
   fn: (client: OpenAI) => Promise<T>,
-  options?: { maxRetries?: number }
+  options?: {
+    maxRetries?: number;
+    validationResults?: Map<ProviderId, ProviderValidationResult>;
+    signal?: AbortSignal;
+  }
 ): Promise<T> {
   const maxRetries = options?.maxRetries ?? 2;
   let activeKeyOverride: string | undefined;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    const client = createOpenAIClient(provider, activeKeyOverride);
+    if (options?.signal?.aborted) {
+      throw new Error("Request aborted by client");
+    }
+    const client = createOpenAIClient(provider, activeKeyOverride, options?.validationResults);
     try {
       return await fn(client);
     } catch (err) {
@@ -143,10 +177,10 @@ export async function withOpenAIProvider<T>(
         isAuthError(err)
       ) {
         activeKeyOverride = "anonymous";
-        return await fn(createOpenAIClient(provider, "anonymous"));
+        continue;
       }
 
-      if (attempt < maxRetries && isTransientError(err)) {
+      if (attempt < maxRetries && isTransientError(err) && !options?.signal?.aborted) {
         const delayMs = getRetryDelayMs(err, attempt);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
         continue;
@@ -156,4 +190,38 @@ export async function withOpenAIProvider<T>(
   }
 
   throw new Error("Exhausted provider retry attempts");
+}
+
+/**
+ * Execute an Anthropic SDK operation with transient retry (429/502/503/504).
+ */
+export async function withAnthropicProvider<T>(
+  provider: ProviderConfig,
+  fn: (client: Anthropic) => Promise<T>,
+  options?: {
+    maxRetries?: number;
+    validationResults?: Map<ProviderId, ProviderValidationResult>;
+    signal?: AbortSignal;
+  }
+): Promise<T> {
+  const maxRetries = options?.maxRetries ?? 2;
+  const client = createAnthropicClient(provider, options?.validationResults);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (options?.signal?.aborted) {
+      throw new Error("Request aborted by client");
+    }
+    try {
+      return await fn(client);
+    } catch (err) {
+      if (attempt < maxRetries && isTransientError(err) && !options?.signal?.aborted) {
+        const delayMs = getRetryDelayMs(err, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new Error("Exhausted Anthropic provider retry attempts");
 }
