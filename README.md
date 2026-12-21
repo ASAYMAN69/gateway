@@ -58,6 +58,7 @@ npm run build
 npm start        # starts http://127.0.0.1:8787
 npm run dev      # watch mode
 npm test         # runs official OpenAI & Anthropic SDK integration tests
+node smoke.js --key=<GATEWAY_API_KEY>   # live smoke test against https://gateway.shibir.xyz using kilo-auto/free
 ```
 
 ### OpenAI SDK
