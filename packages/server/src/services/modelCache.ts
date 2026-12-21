@@ -1,0 +1,223 @@
+import {
+  createAnthropicClient,
+  extractSubProvider,
+  withOpenAIProvider,
+  type CachedModel,
+  type GatewayConfig,
+  type ProviderCatalogStatus,
+  type ProviderConfig,
+  type ProviderId,
+  type UnifiedModelsCatalog,
+} from "@gateway/shared";
+
+export const DEFAULT_MODEL_REFRESH_INTERVAL_MS = 30_000;
+
+export type ProviderModelsFetcher = (provider: ProviderConfig) => Promise<CachedModel[]>;
+
+interface ProviderCacheEntry {
+  models: CachedModel[];
+  lastUpdatedAt: string | null;
+  lastError: string | null;
+}
+
+export interface ModelCatalogFilter {
+  provider?: string;
+  subProvider?: string;
+  q?: string;
+}
+
+export async function defaultFetchProviderModels(
+  provider: ProviderConfig
+): Promise<CachedModel[]> {
+  if (provider.type === "anthropic") {
+    if (!provider.apiKey) return [];
+    const client = createAnthropicClient(provider);
+    const page = await client.models.list();
+    return page.data.map((m) => {
+      const subProvider = extractSubProvider(provider.id, m.id);
+      return {
+        provider: provider.id,
+        subProvider,
+        id: m.id,
+        name: m.display_name || m.id,
+        fullId: `${provider.id}/${m.id}`,
+        created: Math.floor(new Date(m.created_at).getTime() / 1000) || 0,
+        ownedBy: provider.id,
+      };
+    });
+  }
+
+  const page = await withOpenAIProvider(provider, (client) => client.models.list());
+  return page.data.map((m) => {
+    const ownedBy = m.owned_by || provider.id;
+    const subProvider = extractSubProvider(provider.id, m.id, ownedBy);
+    return {
+      provider: provider.id,
+      subProvider,
+      id: m.id,
+      name: (m as { name?: string }).name || m.id,
+      fullId: `${provider.id}/${m.id}`,
+      created: m.created || 0,
+      ownedBy,
+    };
+  });
+}
+
+export function isProviderEnabled(provider: ProviderConfig): boolean {
+  return Boolean(provider.apiKey || provider.anonymousFallback);
+}
+
+/**
+ * Polls all enabled providers on a fixed interval (default 30s) and serves
+ * cached model lists from server memory without making per-request API calls.
+ */
+export class ModelCache {
+  private readonly config: GatewayConfig;
+  private readonly intervalMs: number;
+  private readonly fetcher: ProviderModelsFetcher;
+  private readonly entries = new Map<ProviderId, ProviderCacheEntry>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private initialized = false;
+  private lastCycleAt: string | null = null;
+
+  constructor(
+    config: GatewayConfig,
+    options?: {
+      refreshIntervalMs?: number;
+      fetcher?: ProviderModelsFetcher;
+    }
+  ) {
+    this.config = config;
+    this.intervalMs = options?.refreshIntervalMs ?? DEFAULT_MODEL_REFRESH_INTERVAL_MS;
+    this.fetcher = options?.fetcher ?? defaultFetchProviderModels;
+
+    for (const provider of Object.values(config.providers)) {
+      this.entries.set(provider.id, {
+        models: [],
+        lastUpdatedAt: null,
+        lastError: null,
+      });
+    }
+  }
+
+  start(): void {
+    if (this.timer) return;
+    void this.refreshAll();
+    this.timer = setInterval(() => {
+      void this.refreshAll();
+    }, this.intervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    await this.refreshAll();
+  }
+
+  async refreshAll(): Promise<void> {
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+
+    this.inFlight = (async () => {
+      const enabledProviders = Object.values(this.config.providers).filter(isProviderEnabled);
+
+      await Promise.allSettled(
+        enabledProviders.map(async (provider) => {
+          const existing = this.entries.get(provider.id) ?? {
+            models: [],
+            lastUpdatedAt: null,
+            lastError: null,
+          };
+          try {
+            const models = await this.fetcher(provider);
+            this.entries.set(provider.id, {
+              models,
+              lastUpdatedAt: new Date().toISOString(),
+              lastError: null,
+            });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            // Preserve previously cached models if a background refresh fails
+            this.entries.set(provider.id, {
+              models: existing.models,
+              lastUpdatedAt: existing.lastUpdatedAt,
+              lastError: message,
+            });
+          }
+        })
+      );
+
+      this.lastCycleAt = new Date().toISOString();
+      this.initialized = true;
+    })();
+
+    try {
+      await this.inFlight;
+    } finally {
+      this.inFlight = null;
+    }
+  }
+
+  async getProviderModels(providerId: ProviderId): Promise<CachedModel[]> {
+    await this.ensureInitialized();
+    return this.entries.get(providerId)?.models ?? [];
+  }
+
+  async getCatalog(filter?: ModelCatalogFilter): Promise<UnifiedModelsCatalog> {
+    await this.ensureInitialized();
+
+    const providerFilter = filter?.provider?.trim().toLowerCase();
+    const subProviderFilter = filter?.subProvider?.trim().toLowerCase();
+    const queryFilter = filter?.q?.trim().toLowerCase();
+
+    const providers: ProviderCatalogStatus[] = [];
+    const allModels: CachedModel[] = [];
+
+    for (const provider of Object.values(this.config.providers)) {
+      const entry = this.entries.get(provider.id);
+      const models = entry?.models ?? [];
+      const subProviders = Array.from(
+        new Set(models.map((m) => m.subProvider).filter((s): s is string => Boolean(s)))
+      ).sort();
+
+      providers.push({
+        id: provider.id,
+        name: provider.name,
+        enabled: isProviderEnabled(provider),
+        count: models.length,
+        subProviders,
+        lastUpdatedAt: entry?.lastUpdatedAt ?? null,
+        lastError: entry?.lastError ?? null,
+      });
+
+      for (const m of models) {
+        if (providerFilter && providerFilter !== "all" && m.provider !== providerFilter) continue;
+        if (subProviderFilter && (m.subProvider ?? "").toLowerCase() !== subProviderFilter) {
+          continue;
+        }
+        if (queryFilter) {
+          const haystack = `${m.provider} ${m.subProvider ?? ""} ${m.id} ${m.name}`.toLowerCase();
+          if (!haystack.includes(queryFilter)) continue;
+        }
+        allModels.push(m);
+      }
+    }
+
+    return {
+      updatedAt: this.lastCycleAt,
+      refreshIntervalMs: this.intervalMs,
+      total: allModels.length,
+      providers,
+      models: allModels,
+    };
+  }
+}

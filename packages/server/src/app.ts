@@ -2,12 +2,24 @@ import express, { type Express } from "express";
 import type { GatewayConfig } from "@gateway/shared";
 import { createAuthMiddleware } from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
-import { createModelsRouter } from "./routes/models.js";
+import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
 import { createOpenAIRouter } from "./routes/openai.js";
+import { ModelCache } from "./services/modelCache.js";
 
-export function createApp(config: GatewayConfig): Express {
+export interface CreateAppOptions {
+  modelCache?: ModelCache;
+  startModelCache?: boolean;
+}
+
+export function createApp(config: GatewayConfig, options?: CreateAppOptions): Express {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
+
+  const modelCache = options?.modelCache ?? new ModelCache(config);
+  if (options?.startModelCache !== false) {
+    modelCache.start();
+  }
+  app.locals.modelCache = modelCache;
 
   // CORS headers for local clients/browsers
   app.use((_req, res, next) => {
@@ -31,6 +43,7 @@ export function createApp(config: GatewayConfig): Express {
       defaultProvider: config.defaultProvider,
       defaultModel: config.defaultModel,
       endpoints: {
+        catalog: ["/models", "/v1/models/catalog", "/v1/catalog"],
         openai: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"],
         anthropic: ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"],
       },
@@ -48,10 +61,11 @@ export function createApp(config: GatewayConfig): Express {
   });
 
   const auth = createAuthMiddleware(config);
-  const modelsRouter = createModelsRouter(config);
+  const modelsRouter = createModelsRouter(config, modelCache);
   const openaiRouter = createOpenAIRouter(config);
   const anthropicRouter = createAnthropicRouter(config);
 
+  app.get("/models", auth, createCatalogHandler(modelCache));
   app.use("/v1", auth, modelsRouter, openaiRouter, anthropicRouter);
   app.use("/openai/v1", auth, modelsRouter, openaiRouter);
   app.use("/anthropic/v1", auth, modelsRouter, anthropicRouter);

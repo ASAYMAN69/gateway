@@ -1,0 +1,63 @@
+import type { ProviderId } from "./config.js";
+
+export interface CachedModel {
+  provider: ProviderId;
+  subProvider: string | null;
+  id: string;
+  name: string;
+  fullId: string;
+  created: number;
+  ownedBy: string;
+}
+
+export interface ProviderCatalogStatus {
+  id: ProviderId;
+  name: string;
+  enabled: boolean;
+  count: number;
+  subProviders: string[];
+  lastUpdatedAt: string | null;
+  lastError: string | null;
+}
+
+export interface UnifiedModelsCatalog {
+  updatedAt: string | null;
+  refreshIntervalMs: number;
+  total: number;
+  providers: ProviderCatalogStatus[];
+  models: CachedModel[];
+}
+
+const GENERIC_OWNED_BY = new Set(["system", "library", "organization-owner", "user"]);
+
+/**
+ * Derive a sub-provider name when a gateway/aggregator exposes models from
+ * multiple upstream vendors (e.g. "anthropic/claude-opus-5.5" or "openai/gpt-6.3"
+ * inside Kilo or OpenRouter). Returns null for direct single-vendor providers.
+ */
+export function extractSubProvider(
+  providerId: ProviderId,
+  modelId: string,
+  ownedBy?: string
+): string | null {
+  const slashIdx = modelId.indexOf("/");
+  if (slashIdx > 0) {
+    const prefix = modelId.slice(0, slashIdx).trim().toLowerCase();
+    if (prefix && prefix !== providerId) {
+      return prefix;
+    }
+  }
+
+  if (ownedBy) {
+    const normalizedOwner = ownedBy.trim().toLowerCase();
+    if (
+      normalizedOwner &&
+      normalizedOwner !== providerId &&
+      !GENERIC_OWNED_BY.has(normalizedOwner)
+    ) {
+      return normalizedOwner;
+    }
+  }
+
+  return null;
+}

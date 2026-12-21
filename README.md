@@ -18,8 +18,11 @@ A lightweight Node.js monorepo providing a unified reverse proxy exposing **Open
 ## Endpoints
 
 - `GET /health` — gateway status and provider configuration
+- **Unified Model Catalog (30s background memory cache)**:
+  - `GET /models` (also `GET /v1/models/catalog` and `GET /v1/catalog`) — returns all cached models across every enabled provider, including `provider`, `subProvider` (when present, e.g. `openai`/`anthropic` inside `kilo`), `id`, `name`, and `fullId`. Supports `?provider=`, `?subProvider=`, and `?q=` filters.
+  - Background polling refreshes every `30s` in server memory so client requests never call upstream model APIs on flight.
 - **OpenAI compatible** (`/v1/*` and `/openai/v1/*`):
-  - `GET /v1/models` & `GET /v1/models/:id`
+  - `GET /v1/models` (`?provider=all` or `<provider>`) & `GET /v1/models/:id`
   - `POST /v1/chat/completions` (`stream: true | false`)
   - `POST /v1/completions` (`stream: true | false`)
   - `POST /v1/embeddings`
