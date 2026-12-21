@@ -1,17 +1,27 @@
-import express, { type Express } from "express";
+import express, { type Express, type Request, type Response } from "express";
 import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
-import { createAuthMiddleware } from "./middleware/auth.js";
+import {
+  buildAuthKeyStore,
+  createAuthMiddleware,
+  isGatewayAuthorized,
+  type AuthKeyStore,
+} from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
 import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
 import { createOpenAIRouter } from "./routes/openai.js";
 import { ModelCache } from "./services/modelCache.js";
-import { validateAllProviders, type ProviderCredentialProbe } from "./services/providerValidator.js";
+import {
+  ProviderValidationQueue,
+  type ProviderCredentialProbe,
+} from "./services/providerValidator.js";
 import { UsageTracker } from "./services/usageTracker.js";
 
 export interface CreateAppOptions {
   modelCache?: ModelCache;
   startModelCache?: boolean;
   validationResults?: Map<ProviderId, ProviderValidationResult>;
+  validationQueue?: ProviderValidationQueue;
+  authKeyStore?: AuthKeyStore;
   usageTracker?: UsageTracker;
   probe?: ProviderCredentialProbe;
 }
@@ -20,20 +30,28 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Shared mutable map so /admin/revalidate updates propagate to all routers and ModelCache
+  const startedAtMs = Date.now();
+  const validationQueue = options?.validationQueue;
+  // Shared mutable map so background queue & /admin/revalidate updates propagate everywhere
   const validationResults =
-    options?.validationResults ?? new Map<ProviderId, ProviderValidationResult>();
+    options?.validationResults ??
+    validationQueue?.resultsMap ??
+    new Map<ProviderId, ProviderValidationResult>();
+  const authKeyStore = options?.authKeyStore ?? buildAuthKeyStore(config);
   const usageTracker = options?.usageTracker ?? new UsageTracker();
+  const hasValidationSource = Boolean(options?.validationResults || validationQueue);
   const modelCache =
     options?.modelCache ??
     new ModelCache(config, {
-      validationResults: options?.validationResults ? validationResults : undefined,
+      validationResults: hasValidationSource ? validationResults : undefined,
     });
   if (options?.startModelCache !== false) {
     modelCache.start();
   }
   app.locals.modelCache = modelCache;
   app.locals.validationResults = validationResults;
+  app.locals.validationQueue = validationQueue;
+  app.locals.authKeyStore = authKeyStore;
   app.locals.usageTracker = usageTracker;
 
   if (config.corsOrigin) {
@@ -52,26 +70,37 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   }
 
-  const auth = createAuthMiddleware(config);
-  // Enforce .env API key across every endpoint and unknown route (fail closed)
-  app.use(auth);
+  const healthHandler = (req: Request, res: Response) => {
+    const queueSnapshot = validationQueue?.getSnapshot();
+    const uptimeSeconds = Math.floor((Date.now() - startedAtMs) / 1000);
+    const queuesSummary = queueSnapshot
+      ? {
+          running: queueSnapshot.running,
+          concurrency: queueSnapshot.concurrency,
+          total: queueSnapshot.total,
+          verified: queueSnapshot.verifiedCount,
+          stale: queueSnapshot.staleCount,
+          pending: queueSnapshot.pendingCount,
+        }
+      : {
+          running: false,
+          concurrency: 0,
+          total: Object.keys(config.providers).length,
+          verified: Array.from(validationResults.values()).filter((v) => v.active).length,
+          stale: Array.from(validationResults.values()).filter((v) => !v.active).length,
+          pending: 0,
+        };
 
-  app.get("/", (_req, res) => {
-    res.json({
-      name: "Unified Anthropic + OpenAI Gateway",
-      status: "ok",
-      defaultProvider: config.defaultProvider,
-      defaultModel: config.defaultModel,
-      endpoints: {
-        catalog: ["/models", "/v1/models/catalog", "/v1/catalog"],
-        openai: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"],
-        anthropic: ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"],
-        ops: ["/health", "/usage", "/v1/usage", "/admin/revalidate"],
-      },
-    });
-  });
+    // Unauthenticated callers only receive safe liveness + queue counts (no secrets or upstream URLs)
+    if (!isGatewayAuthorized(req, authKeyStore)) {
+      res.json({
+        status: "ok",
+        uptimeSeconds,
+        queues: queuesSummary,
+      });
+      return;
+    }
 
-  app.get("/health", (_req, res) => {
     const providers = Object.values(config.providers).map((p) => {
       const validation = validationResults.get(p.id);
       return {
@@ -90,15 +119,59 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
           : {}),
       };
     });
-    res.json({ status: "ok", defaultProvider: config.defaultProvider, providers });
+
+    res.json({
+      status: "ok",
+      uptimeSeconds,
+      defaultProvider: config.defaultProvider,
+      queues: queuesSummary,
+      ...(queueSnapshot
+        ? {
+            verifiedQueue: queueSnapshot.verified,
+            staleQueue: queueSnapshot.stale,
+          }
+        : {}),
+      providers,
+    });
+  };
+
+  // Unauthenticated liveness & health-check endpoints for PaaS / load balancers
+  app.get("/health", healthHandler);
+  app.get("/healthz", healthHandler);
+
+  // Enforce pre-loaded in-memory .env API key across every other endpoint & unknown path
+  const auth = createAuthMiddleware(authKeyStore);
+  app.use(auth);
+
+  app.get("/", (_req, res) => {
+    res.json({
+      name: "Unified Anthropic + OpenAI Gateway",
+      status: "ok",
+      defaultProvider: config.defaultProvider,
+      defaultModel: config.defaultModel,
+      endpoints: {
+        catalog: ["/models", "/v1/models/catalog", "/v1/catalog"],
+        openai: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"],
+        anthropic: ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"],
+        ops: ["/health", "/healthz", "/usage", "/v1/usage", "/admin/revalidate"],
+      },
+    });
   });
+
   const modelsRouter = createModelsRouter(config, modelCache);
-  const openaiRouter = createOpenAIRouter(config, validationResults, usageTracker, modelCache);
+  const openaiRouter = createOpenAIRouter(
+    config,
+    validationResults,
+    usageTracker,
+    modelCache,
+    validationQueue
+  );
   const anthropicRouter = createAnthropicRouter(
     config,
     validationResults,
     usageTracker,
-    modelCache
+    modelCache,
+    validationQueue
   );
 
   app.get("/models", createCatalogHandler(modelCache));
@@ -110,16 +183,24 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   });
 
   app.post("/admin/revalidate", async (_req, res) => {
-    const fresh = await validateAllProviders(config, { probe: options?.probe });
-    validationResults.clear();
-    for (const [id, result] of fresh.entries()) {
-      validationResults.set(id, result);
+    const queue =
+      validationQueue ??
+      new ProviderValidationQueue(config, {
+        probe: options?.probe,
+      });
+    await queue.start();
+    if (validationResults !== queue.resultsMap) {
+      validationResults.clear();
+      for (const [id, result] of queue.resultsMap.entries()) {
+        validationResults.set(id, result);
+      }
     }
     modelCache.setValidationResults(validationResults);
     await modelCache.refreshAll({ force: true });
     res.json({
       status: "revalidated",
-      providers: Array.from(fresh.values()),
+      queues: queue.getSnapshot(),
+      providers: Array.from(validationResults.values()),
     });
   });
 

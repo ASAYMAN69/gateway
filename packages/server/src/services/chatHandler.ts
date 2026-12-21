@@ -23,6 +23,7 @@ import {
   sendUpstreamError,
 } from "../middleware/auth.js";
 import type { ModelCache } from "./modelCache.js";
+import type { ProviderValidationQueue } from "./providerValidator.js";
 import type { UsageTracker } from "./usageTracker.js";
 
 export type ProtocolFormat = "openai" | "anthropic";
@@ -206,11 +207,13 @@ export async function handleUnifiedChat(
     config: GatewayConfig;
     defaultFormat: ProtocolFormat;
     validationResults?: Map<ProviderId, ProviderValidationResult>;
+    validationQueue?: ProviderValidationQueue;
     usageTracker?: UsageTracker;
     modelCache?: ModelCache;
   }
 ): Promise<void> {
-  const { config, defaultFormat, validationResults, usageTracker, modelCache } = deps;
+  const { config, defaultFormat, validationResults, validationQueue, usageTracker, modelCache } =
+    deps;
   const rawBody = req.body as Record<string, unknown> | undefined;
 
   if (!rawBody || !Array.isArray(rawBody.messages) || rawBody.messages.length === 0) {
@@ -231,6 +234,9 @@ export async function handleUnifiedChat(
   const headerProvider =
     typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
   const target = resolveTarget(config, requestedModel, headerProvider);
+  if (validationQueue?.isPending(target.provider.id)) {
+    await validationQueue.waitForProvider(target.provider.id);
+  }
   if (!ensureProviderActive(req, res, target.provider.id, validationResults)) return;
 
   const isStream = Boolean(rawBody.stream);

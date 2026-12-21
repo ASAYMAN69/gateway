@@ -16,9 +16,12 @@ import {
   type UnifiedModelsCatalog,
 } from "@gateway/shared";
 import { createApp } from "./app.js";
+import { buildAuthKeyStore } from "./middleware/auth.js";
 import { DEFAULT_MODEL_REFRESH_INTERVAL_MS, ModelCache } from "./services/modelCache.js";
 import {
+  computeConcurrencyLimit,
   defaultProbeProviderCredential,
+  ProviderValidationQueue,
   selectProbeModel,
   validateAllProviders,
 } from "./services/providerValidator.js";
@@ -333,7 +336,13 @@ describe("HTTP endpoints (offline)", () => {
       assert.equal(rootUnauth.status, 401);
 
       const healthUnauth = await fetch(`${url}/health`);
-      assert.equal(healthUnauth.status, 401);
+      assert.equal(healthUnauth.status, 200);
+      const healthUnauthJson = (await healthUnauth.json()) as { status: string; providers?: unknown };
+      assert.equal(healthUnauthJson.status, "ok");
+      assert.equal(healthUnauthJson.providers, undefined);
+
+      const healthzUnauth = await fetch(`${url}/healthz`);
+      assert.equal(healthzUnauth.status, 200);
 
       const healthAuthed = await fetch(`${url}/health`, {
         headers: { Authorization: "Bearer secret-123" },
@@ -732,9 +741,17 @@ describe("HTTP endpoints (offline)", () => {
       const catalogAfter = await cache.getCatalog();
       assert.equal(catalogAfter.total, 2);
 
-      // Unauthenticated /health is blocked (401) when gateway keys are set; lowercase bearer works
+      // Unauthenticated /health returns 200 liveness + queue counts without exposing providers; lowercase bearer returns providers
       const unauthHealth = await fetch(`${url}/health`);
-      assert.equal(unauthHealth.status, 401);
+      assert.equal(unauthHealth.status, 200);
+      const unauthHealthJson = (await unauthHealth.json()) as {
+        status: string;
+        queues?: { total: number };
+        providers?: unknown;
+      };
+      assert.equal(unauthHealthJson.status, "ok");
+      assert.ok((unauthHealthJson.queues?.total ?? 0) > 0);
+      assert.equal(unauthHealthJson.providers, undefined);
 
       const authedHealth = await fetch(`${url}/health`, {
         headers: { Authorization: "bearer key-alpha" },
@@ -1202,7 +1219,7 @@ describe("HTTP endpoints (offline)", () => {
     }
   });
 
-  it("fails closed on every endpoint when GATEWAY_API_KEY is missing or wrong", async () => {
+  it("fails closed on protected endpoints when GATEWAY_API_KEY is missing, while serving unauthed /health", async () => {
     const emptyCfg = loadConfig({});
     const app = createApp(emptyCfg, { startModelCache: false });
     const server = await new Promise<http.Server>((resolve) => {
@@ -1214,9 +1231,13 @@ describe("HTTP endpoints (offline)", () => {
       assert.ok(addr && typeof addr !== "string");
       const url = `http://127.0.0.1:${addr.port}`;
 
+      const healthRes = await fetch(`${url}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthzRes = await fetch(`${url}/healthz`);
+      assert.equal(healthzRes.status, 200);
+
       const checks = [
         fetch(`${url}/`),
-        fetch(`${url}/health`),
         fetch(`${url}/models`),
         fetch(`${url}/usage`),
         fetch(`${url}/v1/models`, { headers: { Authorization: "Bearer anything" } }),
@@ -1227,6 +1248,111 @@ describe("HTTP endpoints (offline)", () => {
       for (const r of responses) {
         assert.equal(r.status, 401);
       }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("batches validation via sliding-window verified/stale queues and pre-loads secret keys in memory", async () => {
+    assert.equal(computeConcurrencyLimit(undefined, 128 * 1024 * 1024), 8);
+    assert.equal(computeConcurrencyLimit(undefined, 4096 * 1024 * 1024), 50);
+    assert.equal(computeConcurrencyLimit(undefined, 16 * 1024 * 1024), 4);
+    assert.equal(computeConcurrencyLimit(12, 16 * 1024 * 1024), 12);
+
+    const cfg = loadConfig({
+      GATEWAY_API_KEY: "mem-secret-1",
+      GATEWAY_API_KEYS: "mem-secret-2",
+      KILO_BASE_URL: "https://kilo.example.test/api/openrouter",
+      OPENAI_BASE_URL: "https://openai.example.test/v1",
+      OPENAI_API_KEY: "sk-openai",
+      GROQ_BASE_URL: "https://groq.example.test/openai/v1",
+      GROQ_API_KEY: "gsk-groq",
+      MISTRAL_BASE_URL: "https://mistral.example.test/v1",
+      MISTRAL_API_KEY: "mk-mistral",
+    });
+
+    const keyStore = buildAuthKeyStore(cfg);
+    assert.equal(keyStore.keyBuffers.length, 2);
+
+    let maxInFlight = 0;
+    let inFlight = 0;
+    const completionOrder: string[] = [];
+
+    const queue = new ProviderValidationQueue(cfg, {
+      concurrency: 2,
+      probe: async (provider) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (provider.id === "kilo") {
+            // Slow probe takes 60ms while the other worker drains openai -> groq -> mistral
+            await new Promise((r) => setTimeout(r, 60));
+            completionOrder.push(provider.id);
+            return { reachable: true, authenticated: true, reason: "slow ok" };
+          }
+          await new Promise((r) => setTimeout(r, 5));
+          completionOrder.push(provider.id);
+          if (provider.id === "groq") {
+            return { reachable: true, authenticated: false, reason: "bad groq key" };
+          }
+          return { reachable: true, authenticated: true, reason: "fast ok" };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    const runPromise = queue.start();
+    // waitForProvider resolves as soon as that single provider finishes
+    const openaiRes = await queue.waitForProvider("openai");
+    assert.equal(openaiRes?.active, true);
+
+    await runPromise;
+    assert.ok(maxInFlight <= 2, `Expected concurrency <= 2, got ${maxInFlight}`);
+    // Fast workers must finish before slow kilo completes (no batch barrier)
+    assert.notEqual(completionOrder[completionOrder.length - 1], "mistral");
+
+    const snap = queue.getSnapshot();
+    assert.equal(snap.running, false);
+    assert.equal(snap.pendingCount, 0);
+    assert.equal(snap.verifiedCount, 3); // kilo, openai, mistral
+    assert.equal(snap.staleCount, snap.total - 3);
+
+    const app = createApp(cfg, {
+      validationQueue: queue,
+      authKeyStore: keyStore,
+      startModelCache: false,
+    });
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const url = `http://127.0.0.1:${addr.port}`;
+
+      const pubHealth = await fetch(`${url}/health`);
+      assert.equal(pubHealth.status, 200);
+      const pubJson = (await pubHealth.json()) as {
+        status: string;
+        queues: { verified: number; stale: number; pending: number };
+        verifiedQueue?: unknown;
+      };
+      assert.equal(pubJson.queues.verified, 3);
+      assert.equal(pubJson.queues.pending, 0);
+      assert.equal(pubJson.verifiedQueue, undefined);
+
+      const authHealth = await fetch(`${url}/health`, {
+        headers: { Authorization: "Bearer mem-secret-2" },
+      });
+      assert.equal(authHealth.status, 200);
+      const authJson = (await authHealth.json()) as {
+        verifiedQueue: Array<{ id: string }>;
+        staleQueue: Array<{ id: string }>;
+      };
+      assert.equal(authJson.verifiedQueue.length, 3);
+      assert.equal(authJson.staleQueue.length, snap.staleCount);
     } finally {
       server.close();
     }

@@ -20,20 +20,12 @@ export function extractGatewayToken(req: Request): string {
   return bearer || xApiKey;
 }
 
-function constantTimeMatch(candidate: string, allowedKeys: string[]): boolean {
-  const candidateBuf = Buffer.from(candidate, "utf8");
-  let matched = false;
-  for (const key of allowedKeys) {
-    const keyBuf = Buffer.from(key, "utf8");
-    if (keyBuf.length === candidateBuf.length && timingSafeEqual(candidateBuf, keyBuf)) {
-      matched = true;
-    }
-  }
-  return matched;
+export interface AuthKeyStore {
+  readonly keyBuffers: readonly Buffer[];
 }
 
-export function isGatewayAuthorized(req: Request, config: GatewayConfig): boolean {
-  const allowedKeys = Array.from(
+export function buildAuthKeyStore(config: GatewayConfig): AuthKeyStore {
+  const uniqueKeys = Array.from(
     new Set(
       config.gatewayApiKeys?.length
         ? config.gatewayApiKeys
@@ -42,11 +34,38 @@ export function isGatewayAuthorized(req: Request, config: GatewayConfig): boolea
           : []
     )
   );
+  return {
+    keyBuffers: uniqueKeys.map((k) => Buffer.from(k, "utf8")),
+  };
+}
+
+function isAuthKeyStore(value: GatewayConfig | AuthKeyStore): value is AuthKeyStore {
+  return "keyBuffers" in value;
+}
+
+function constantTimeBufferMatch(candidate: string, keyBuffers: readonly Buffer[]): boolean {
+  const candidateBuf = Buffer.from(candidate, "utf8");
+  let matched = false;
+  for (const keyBuf of keyBuffers) {
+    if (keyBuf.length === candidateBuf.length && timingSafeEqual(candidateBuf, keyBuf)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+export function isGatewayAuthorized(
+  req: Request,
+  configOrStore: GatewayConfig | AuthKeyStore
+): boolean {
+  const keyStore = isAuthKeyStore(configOrStore)
+    ? configOrStore
+    : buildAuthKeyStore(configOrStore);
   // Fail closed: never allow anonymous/unauthenticated requests to the server
-  if (allowedKeys.length === 0) return false;
+  if (keyStore.keyBuffers.length === 0) return false;
   const token = extractGatewayToken(req);
   if (!token) return false;
-  return constantTimeMatch(token, allowedKeys);
+  return constantTimeBufferMatch(token, keyStore.keyBuffers);
 }
 
 export function attachDisconnectAbort(res: Response): {
@@ -129,9 +148,13 @@ export function sendUpstreamError(
   });
 }
 
-export function createAuthMiddleware(config: GatewayConfig) {
+export function createAuthMiddleware(configOrStore: GatewayConfig | AuthKeyStore) {
+  const keyStore = isAuthKeyStore(configOrStore)
+    ? configOrStore
+    : buildAuthKeyStore(configOrStore);
+
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (!isGatewayAuthorized(req, config)) {
+    if (!isGatewayAuthorized(req, keyStore)) {
       sendUpstreamError(req, res, { status: 401, message: "Invalid gateway API key" }, 401);
       return;
     }

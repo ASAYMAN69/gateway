@@ -31,9 +31,12 @@ const testModel = config.defaultModel;
 console.log(`Testing gateway at ${baseUrl} using model=${testModel}`);
 
 try {
-  // 1. Health check (must fail without key, pass with .env key)
+  // 1. Unauthenticated /health succeeds with safe liveness summary; authenticated /health returns provider details
   const unauthHealth = await fetch(`${baseUrl}/health`);
-  assert.equal(unauthHealth.status, 401);
+  assert.equal(unauthHealth.status, 200);
+  const unauthHealthJson = (await unauthHealth.json()) as { status: string; providers?: unknown };
+  assert.equal(unauthHealthJson.status, "ok");
+  assert.equal(unauthHealthJson.providers, undefined);
 
   const healthRes = await fetch(`${baseUrl}/health`, {
     headers: { Authorization: `Bearer ${gatewayKey}` },
