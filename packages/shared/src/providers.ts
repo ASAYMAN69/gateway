@@ -9,16 +9,17 @@ export interface ResolvedTarget {
   pinned: boolean;
 }
 
-const KNOWN_PROVIDERS = new Set<ProviderId>([
-  "kilo",
-  "openrouter",
-  "openai",
-  "anthropic",
-  "deepseek",
-  "groq",
-  "mistral",
-  "gemini",
-]);
+const PROVIDER_ALIASES: Record<string, ProviderId> = {
+  huggingface: "hf",
+  codebuff: "freebuff",
+  google: "gemini",
+};
+
+function resolveProviderId(raw: string, config: GatewayConfig): ProviderId | null {
+  const normalized = raw.trim().toLowerCase();
+  const mapped = PROVIDER_ALIASES[normalized] ?? (normalized as ProviderId);
+  return mapped in config.providers ? mapped : null;
+}
 
 export function resolveTarget(
   config: GatewayConfig,
@@ -28,19 +29,25 @@ export function resolveTarget(
   const rawModel = requestedModel?.trim() || config.defaultModel;
 
   if (headerProvider) {
-    const candidate = headerProvider.trim().toLowerCase() as ProviderId;
-    if (KNOWN_PROVIDERS.has(candidate)) {
+    const candidate = resolveProviderId(headerProvider, config);
+    if (candidate) {
       const prefix = `${candidate}/`;
-      const model = rawModel.startsWith(prefix) ? rawModel.slice(prefix.length) : rawModel;
+      const rawPrefix = `${headerProvider.trim().toLowerCase()}/`;
+      const model = rawModel.startsWith(prefix)
+        ? rawModel.slice(prefix.length)
+        : rawModel.startsWith(rawPrefix)
+          ? rawModel.slice(rawPrefix.length)
+          : rawModel;
       return { provider: config.providers[candidate], model, pinned: true };
     }
   }
 
   const slashIdx = rawModel.indexOf("/");
   if (slashIdx > 0) {
-    const prefix = rawModel.slice(0, slashIdx).toLowerCase() as ProviderId;
+    const rawPrefix = rawModel.slice(0, slashIdx).toLowerCase();
+    const prefix = resolveProviderId(rawPrefix, config);
     const rest = rawModel.slice(slashIdx + 1);
-    if (KNOWN_PROVIDERS.has(prefix) && rest) {
+    if (prefix && rest) {
       const providerCfg = config.providers[prefix];
       const isKiloOpenRouterFree =
         prefix === "openrouter" && rest === "free" && config.defaultProvider === "kilo";

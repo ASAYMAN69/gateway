@@ -36,8 +36,8 @@ A lightweight Node.js monorepo providing a unified reverse proxy exposing **Open
 ## Provider Routing
 
 Requests route to `DEFAULT_PROVIDER` (`kilo` by default) unless:
-- An `x-provider: <provider>` header is sent (`kilo`, `openrouter`, `openai`, `anthropic`, `deepseek`, `groq`, `mistral`, `gemini`), or
-- The `model` includes a configured provider prefix such as `openrouter/anthropic/claude-3.5-sonnet` or `openai/gpt-4o`.
+- An `x-provider: <provider>` header is sent (`kilo`, `openrouter`, `openai`, `anthropic`, `deepseek`, `groq`, `mistral`, `gemini`, `opencode`, `agentrouter`, `cline`, `zoocode`, `hf`, `freebuff`), or
+- The `model` includes a configured provider prefix such as `openrouter/anthropic/claude-3.5-sonnet`, `openai/gpt-4o`, or `hf/meta-llama/Llama-3.3-70B-Instruct`.
 
 ## Authentication & Cross-Protocol Translation
 

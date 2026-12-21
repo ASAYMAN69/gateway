@@ -8,7 +8,13 @@ export type ProviderId =
   | "deepseek"
   | "groq"
   | "mistral"
-  | "gemini";
+  | "gemini"
+  | "opencode"
+  | "agentrouter"
+  | "cline"
+  | "zoocode"
+  | "hf"
+  | "freebuff";
 
 export interface ProviderConfig {
   id: ProviderId;
@@ -32,14 +38,200 @@ export interface GatewayConfig {
   providers: Record<ProviderId, ProviderConfig>;
 }
 
+interface ProviderSpec {
+  id: ProviderId;
+  name: string;
+  type: ProviderType;
+  urlEnvKeys: string[];
+  keyEnvKeys: string[];
+  defaultUrl: string;
+  defaultHeaders?: Record<string, string>;
+  anonymousFallbackEnv?: string;
+}
+
+const PROVIDER_SPECS: ProviderSpec[] = [
+  {
+    id: "kilo",
+    name: "Kilo AI (OpenRouter)",
+    type: "openai-compatible",
+    urlEnvKeys: ["KILO_BASE_URL", "KILO_API_URL"],
+    keyEnvKeys: ["KILO_API_KEY"],
+    defaultUrl: "https://api.kilo.ai/api/openrouter",
+    defaultHeaders: {
+      "HTTP-Referer": "https://kilo.ai/",
+      "X-Title": "Kilo Code",
+      "User-Agent": "KiloCode/1.0",
+    },
+    anonymousFallbackEnv: "KILO_ANONYMOUS_FALLBACK",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    type: "openai-compatible",
+    urlEnvKeys: ["OPENROUTER_BASE_URL", "OPENROUTER_API_URL"],
+    keyEnvKeys: ["OPENROUTER_API_KEY"],
+    defaultUrl: "https://openrouter.ai/api/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://localhost/",
+      "X-Title": "Unified LLM Gateway",
+    },
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    type: "openai-compatible",
+    urlEnvKeys: ["OPENAI_BASE_URL", "OPENAI_API_URL"],
+    keyEnvKeys: ["OPENAI_API_KEY"],
+    defaultUrl: "https://api.openai.com/v1",
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    type: "anthropic",
+    urlEnvKeys: ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"],
+    keyEnvKeys: ["ANTHROPIC_API_KEY"],
+    defaultUrl: "https://api.anthropic.com",
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    type: "openai-compatible",
+    urlEnvKeys: ["DEEPSEEK_BASE_URL", "DEEPSEEK_API_URL"],
+    keyEnvKeys: ["DEEPSEEK_API_KEY"],
+    defaultUrl: "https://api.deepseek.com/v1",
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    type: "openai-compatible",
+    urlEnvKeys: ["GROQ_BASE_URL", "GROQ_API_URL"],
+    keyEnvKeys: ["GROQ_API_KEY"],
+    defaultUrl: "https://api.groq.com/openai/v1",
+  },
+  {
+    id: "mistral",
+    name: "Mistral",
+    type: "openai-compatible",
+    urlEnvKeys: ["MISTRAL_BASE_URL", "MISTRAL_API_URL"],
+    keyEnvKeys: ["MISTRAL_API_KEY"],
+    defaultUrl: "https://api.mistral.ai/v1",
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini (OpenAI Compatible)",
+    type: "openai-compatible",
+    urlEnvKeys: ["GEMINI_BASE_URL", "GEMINI_API_URL"],
+    keyEnvKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_AI_API_KEY"],
+    defaultUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode Zen",
+    type: "openai-compatible",
+    urlEnvKeys: ["OPENCODE_BASE_URL", "OPENCODE_API_URL"],
+    keyEnvKeys: ["OPENCODE_API_KEY"],
+    defaultUrl: "https://opencode.ai/zen/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://opencode.ai/",
+      "User-Agent": "opencode/latest/1.18.25/cli",
+      "x-opencode-client": "tui",
+      "x-opencode-session": "gateway",
+    },
+  },
+  {
+    id: "agentrouter",
+    name: "AgentRouter",
+    type: "openai-compatible",
+    urlEnvKeys: ["AGENTROUTER_BASE_URL", "AGENTROUTER_API_URL"],
+    keyEnvKeys: ["AGENTROUTER_API_KEY"],
+    defaultUrl: "https://agentrouter.org/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://agentrouter.org/",
+      "X-Title": "Unified LLM Gateway",
+      "User-Agent": "Cline/3.0.0",
+    },
+  },
+  {
+    id: "cline",
+    name: "Cline API",
+    type: "openai-compatible",
+    urlEnvKeys: ["CLINE_BASE_URL", "CLINE_API_URL"],
+    keyEnvKeys: ["CLINE_API_KEY"],
+    defaultUrl: "https://api.cline.bot/api/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://cline.bot/",
+      "X-Title": "Unified LLM Gateway",
+    },
+  },
+  {
+    id: "zoocode",
+    name: "Zoo Code",
+    type: "openai-compatible",
+    urlEnvKeys: ["ZOOCODE_BASE_URL", "ZOOCODE_API_URL"],
+    keyEnvKeys: ["ZOOCODE_API_KEY"],
+    defaultUrl: "https://www.zoocode.dev/api/gateway/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://zoocode.dev/",
+      "X-Title": "Unified LLM Gateway",
+      "X-Zoo-Editor": "vscode",
+      "X-Zoo-Extension-Version": "3.0.0",
+    },
+  },
+  {
+    id: "hf",
+    name: "Hugging Face Inference",
+    type: "openai-compatible",
+    urlEnvKeys: ["HF_BASE_URL", "HF_API_URL"],
+    keyEnvKeys: ["HF_API_KEY", "HF_TOKEN"],
+    defaultUrl: "https://router.huggingface.co/v1",
+  },
+  {
+    id: "freebuff",
+    name: "Freebuff / Codebuff",
+    type: "openai-compatible",
+    urlEnvKeys: ["FREEBUFF_BASE_URL", "FREEBUFF_API_URL"],
+    keyEnvKeys: ["FREEBUFF_API_KEY", "CODEBUFF_API_KEY"],
+    defaultUrl: "https://www.codebuff.com/api/v1",
+    defaultHeaders: {
+      "HTTP-Referer": "https://freebuff.com/",
+      "X-Title": "Unified LLM Gateway",
+      "User-Agent": "Freebuff/1.0.0",
+    },
+  },
+];
+
+function firstEnvValue(env: NodeJS.ProcessEnv, keys: string[]): string | undefined {
+  for (const k of keys) {
+    if (env[k] !== undefined) return env[k];
+  }
+  return undefined;
+}
+
+function normalizeBaseUrl(raw: string, providerId: ProviderId): string {
+  let clean = raw.trim().replace(/\/+$/, "");
+  clean = clean.replace(/\/chat\/completions$/, "");
+  if (providerId === "agentrouter" && clean && !clean.endsWith("/v1")) {
+    try {
+      const parsed = new URL(clean);
+      if (parsed.pathname === "" || parsed.pathname === "/") {
+        clean = `${clean}/v1`;
+      }
+    } catch {
+      // Keep invalid URL untouched so startup validation rejects it cleanly
+    }
+  }
+  return clean;
+}
+
 function resolveProviderBaseURL(
   rawUrl: string | undefined,
   apiKey: string,
   defaultUrl: string,
+  providerId: ProviderId,
   useDefaultWhenUnset = false
 ): string {
   if (rawUrl !== undefined) {
-    return rawUrl.trim().replace(/\/+$/, "");
+    return normalizeBaseUrl(rawUrl, providerId);
   }
   if (apiKey || useDefaultWhenUnset) {
     return defaultUrl.replace(/\/+$/, "");
@@ -51,123 +243,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   const defaultProvider = (env.DEFAULT_PROVIDER || "kilo").trim().toLowerCase() as ProviderId;
   const defaultModel = env.DEFAULT_MODEL?.trim() || "kilo-auto/free";
 
-  const kiloKey = env.KILO_API_KEY?.trim() || "";
-  const openrouterKey = env.OPENROUTER_API_KEY?.trim() || "";
-  const openaiKey = env.OPENAI_API_KEY?.trim() || "";
-  const anthropicKey = env.ANTHROPIC_API_KEY?.trim() || "";
-  const deepseekKey = env.DEEPSEEK_API_KEY?.trim() || "";
-  const groqKey = env.GROQ_API_KEY?.trim() || "";
-  const mistralKey = env.MISTRAL_API_KEY?.trim() || "";
-  const geminiKey = env.GEMINI_API_KEY?.trim() || "";
-
-  const providers: Record<ProviderId, ProviderConfig> = {
-    kilo: {
-      id: "kilo",
-      name: "Kilo AI (OpenRouter)",
-      type: "openai-compatible",
+  const providers = {} as Record<ProviderId, ProviderConfig>;
+  for (const spec of PROVIDER_SPECS) {
+    const rawKey = firstEnvValue(env, spec.keyEnvKeys)?.trim() || "";
+    const rawUrl = firstEnvValue(env, spec.urlEnvKeys);
+    providers[spec.id] = {
+      id: spec.id,
+      name: spec.name,
+      type: spec.type,
       baseURL: resolveProviderBaseURL(
-        env.KILO_BASE_URL,
-        kiloKey,
-        "https://api.kilo.ai/api/openrouter",
-        defaultProvider === "kilo"
+        rawUrl,
+        rawKey,
+        spec.defaultUrl,
+        spec.id,
+        defaultProvider === spec.id
       ),
-      apiKey: kiloKey,
-      defaultHeaders: {
-        "HTTP-Referer": "https://kilo.ai/",
-        "X-Title": "Kilo Code",
-        "User-Agent": "KiloCode/1.0",
-      },
-      anonymousFallback: env.KILO_ANONYMOUS_FALLBACK !== "false",
-    },
-    openrouter: {
-      id: "openrouter",
-      name: "OpenRouter",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.OPENROUTER_BASE_URL,
-        openrouterKey,
-        "https://openrouter.ai/api/v1",
-        defaultProvider === "openrouter"
-      ),
-      apiKey: openrouterKey,
-      defaultHeaders: {
-        "HTTP-Referer": "https://localhost/",
-        "X-Title": "Unified LLM Gateway",
-      },
-    },
-    openai: {
-      id: "openai",
-      name: "OpenAI",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.OPENAI_BASE_URL,
-        openaiKey,
-        "https://api.openai.com/v1",
-        defaultProvider === "openai"
-      ),
-      apiKey: openaiKey,
-    },
-    anthropic: {
-      id: "anthropic",
-      name: "Anthropic",
-      type: "anthropic",
-      baseURL: resolveProviderBaseURL(
-        env.ANTHROPIC_BASE_URL,
-        anthropicKey,
-        "https://api.anthropic.com",
-        defaultProvider === "anthropic"
-      ),
-      apiKey: anthropicKey,
-    },
-    deepseek: {
-      id: "deepseek",
-      name: "DeepSeek",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.DEEPSEEK_BASE_URL,
-        deepseekKey,
-        "https://api.deepseek.com/v1",
-        defaultProvider === "deepseek"
-      ),
-      apiKey: deepseekKey,
-    },
-    groq: {
-      id: "groq",
-      name: "Groq",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.GROQ_BASE_URL,
-        groqKey,
-        "https://api.groq.com/openai/v1",
-        defaultProvider === "groq"
-      ),
-      apiKey: groqKey,
-    },
-    mistral: {
-      id: "mistral",
-      name: "Mistral",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.MISTRAL_BASE_URL,
-        mistralKey,
-        "https://api.mistral.ai/v1",
-        defaultProvider === "mistral"
-      ),
-      apiKey: mistralKey,
-    },
-    gemini: {
-      id: "gemini",
-      name: "Google Gemini (OpenAI Compatible)",
-      type: "openai-compatible",
-      baseURL: resolveProviderBaseURL(
-        env.GEMINI_BASE_URL,
-        geminiKey,
-        "https://generativelanguage.googleapis.com/v1beta/openai",
-        defaultProvider === "gemini"
-      ),
-      apiKey: geminiKey,
-    },
-  };
+      apiKey: rawKey,
+      ...(spec.defaultHeaders ? { defaultHeaders: spec.defaultHeaders } : {}),
+      ...(spec.anonymousFallbackEnv
+        ? { anonymousFallback: env[spec.anonymousFallbackEnv] !== "false" }
+        : {}),
+    };
+  }
 
   const singleKey = env.GATEWAY_API_KEY?.trim() || "";
   const extraKeys = (env.GATEWAY_API_KEYS || "")

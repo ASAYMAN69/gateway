@@ -50,6 +50,35 @@ describe("gateway config and routing", () => {
     assert.equal(headerOverride.provider.id, "deepseek");
     assert.equal(headerOverride.model, "deepseek-chat");
   });
+
+  it("loads and routes the newly added OpenAI-compatible providers", () => {
+    const cfg = loadConfig({
+      OPENCODE_API_KEY: "oc-test",
+      AGENTROUTER_BASE_URL: "https://agentrouter.org",
+      AGENTROUTER_API_KEY: "ar-test",
+      CLINE_API_KEY: "cl-test",
+      ZOOCODE_API_KEY: "zc-test",
+      HF_TOKEN: "hf-test",
+      CODEBUFF_API_KEY: "fb-test",
+    });
+
+    assert.equal(cfg.providers.opencode.baseURL, "https://opencode.ai/zen/v1");
+    assert.equal(cfg.providers.agentrouter.baseURL, "https://agentrouter.org/v1");
+    assert.equal(cfg.providers.cline.baseURL, "https://api.cline.bot/api/v1");
+    assert.equal(cfg.providers.zoocode.baseURL, "https://www.zoocode.dev/api/gateway/v1");
+    assert.equal(cfg.providers.hf.baseURL, "https://router.huggingface.co/v1");
+    assert.equal(cfg.providers.hf.apiKey, "hf-test");
+    assert.equal(cfg.providers.freebuff.baseURL, "https://www.codebuff.com/api/v1");
+    assert.equal(cfg.providers.freebuff.apiKey, "fb-test");
+
+    const hfPrefixed = resolveTarget(cfg, "huggingface/meta-llama/Llama-3.3-70B-Instruct");
+    assert.equal(hfPrefixed.provider.id, "hf");
+    assert.equal(hfPrefixed.model, "meta-llama/Llama-3.3-70B-Instruct");
+
+    const fbHeader = resolveTarget(cfg, "codebuff/deepseek/deepseek-v4-flash", "codebuff");
+    assert.equal(fbHeader.provider.id, "freebuff");
+    assert.equal(fbHeader.model, "deepseek/deepseek-v4-flash");
+  });
 });
 
 describe("protocol translators", () => {
