@@ -29,6 +29,24 @@ function contentPartsToAnthropic(
           source: { type: "url", url },
         });
       }
+    } else if (part.type === "file") {
+      const fileData = part.file?.file_data;
+      const match = fileData ? /^data:([^;]+);base64,(.+)$/.exec(fileData) : null;
+      if (match && match[1] === "application/pdf") {
+        blocks.push({
+          type: "document",
+          source: {
+            type: "base64",
+            media_type: "application/pdf",
+            data: match[2],
+          },
+        });
+      } else if (fileData) {
+        blocks.push({
+          type: "text",
+          text: `[File: ${part.file?.filename || "attachment"}]`,
+        });
+      }
     }
   }
   return blocks;
@@ -114,18 +132,49 @@ export function openAIRequestToAnthropic(
     }
   }
 
-  const out: Anthropic.MessageCreateParams & { temperature?: number; top_p?: number } = {
+  const out: Anthropic.MessageCreateParams & {
+    temperature?: number;
+    top_p?: number;
+    top_k?: number;
+  } = {
     model: resolvedModel,
     max_tokens: req.max_completion_tokens ?? req.max_tokens ?? 4096,
     messages,
     stream: Boolean(req.stream),
   };
 
+  const reqExtras = req as OpenAI.Chat.ChatCompletionCreateParams & { top_k?: number };
   if (systemParts.length > 0) out.system = systemParts.join("\n\n");
   if (req.temperature !== undefined && req.temperature !== null) out.temperature = req.temperature;
   if (req.top_p !== undefined && req.top_p !== null) out.top_p = req.top_p;
+  if (reqExtras.top_k !== undefined && reqExtras.top_k !== null) out.top_k = reqExtras.top_k;
   if (req.stop) {
     out.stop_sequences = Array.isArray(req.stop) ? req.stop : [req.stop];
+  }
+
+  if (req.reasoning_effort && req.reasoning_effort !== "none") {
+    const effort =
+      req.reasoning_effort === "minimal" ? "low" : req.reasoning_effort;
+    out.output_config = {
+      ...(out.output_config ?? {}),
+      effort,
+    };
+  }
+
+  if (
+    req.response_format &&
+    typeof req.response_format === "object" &&
+    req.response_format.type === "json_schema" &&
+    "json_schema" in req.response_format &&
+    req.response_format.json_schema?.schema
+  ) {
+    out.output_config = {
+      ...(out.output_config ?? {}),
+      format: {
+        type: "json_schema",
+        schema: req.response_format.json_schema.schema as Record<string, unknown>,
+      },
+    };
   }
 
   if (req.tools?.length) {

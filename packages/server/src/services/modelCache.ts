@@ -1,7 +1,6 @@
 import {
   createAnthropicClient,
   extractSubProvider,
-  withOpenAIProvider,
   type CachedModel,
   type GatewayConfig,
   type ProviderCatalogStatus,
@@ -27,6 +26,23 @@ export interface ModelCatalogFilter {
   q?: string;
 }
 
+interface RawModelItem {
+  id?: string;
+  name?: string;
+  created?: number;
+  owned_by?: string;
+  context_length?: number;
+  max_completion_tokens?: number;
+  max_tokens?: number;
+  supported_parameters?: string[];
+  pricing?: Record<string, string | number>;
+  isFree?: boolean;
+  top_provider?: {
+    context_length?: number;
+    max_completion_tokens?: number;
+  };
+}
+
 export async function defaultFetchProviderModels(
   provider: ProviderConfig
 ): Promise<CachedModel[]> {
@@ -36,6 +52,7 @@ export async function defaultFetchProviderModels(
     const page = await client.models.list();
     return page.data.map((m) => {
       const subProvider = extractSubProvider(provider.id, m.id);
+      const raw = m as unknown as { max_tokens?: number; max_input_tokens?: number };
       return {
         provider: provider.id,
         subProvider,
@@ -44,22 +61,63 @@ export async function defaultFetchProviderModels(
         fullId: `${provider.id}/${m.id}`,
         created: Math.floor(new Date(m.created_at).getTime() / 1000) || 0,
         ownedBy: provider.id,
+        contextLength: raw.max_input_tokens ?? null,
+        maxOutputTokens: raw.max_tokens ?? null,
       };
     });
   }
 
-  const page = await withOpenAIProvider(provider, (client) => client.models.list());
-  return page.data.map((m) => {
+  const key = provider.apiKey || (provider.anonymousFallback ? "anonymous" : "");
+  const headers: Record<string, string> = {
+    ...(provider.defaultHeaders ?? {}),
+  };
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+
+  let res = await fetch(`${provider.baseURL}/models`, {
+    headers,
+    signal: AbortSignal.timeout(10_000),
+  });
+  if ((res.status === 401 || res.status === 403) && provider.id === "kilo" && provider.anonymousFallback) {
+    res = await fetch(`${provider.baseURL}/models`, {
+      headers: {
+        ...headers,
+        Authorization: "Bearer anonymous",
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+  }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching ${provider.id} models`);
+  }
+
+  const payload = (await res.json()) as { data?: RawModelItem[] };
+  const items = Array.isArray(payload?.data) ? payload.data : [];
+
+  return items.map((m) => {
+    const id = String(m.id ?? "");
     const ownedBy = m.owned_by || provider.id;
-    const subProvider = extractSubProvider(provider.id, m.id, ownedBy);
+    const subProvider = extractSubProvider(provider.id, id, ownedBy);
+    const contextLength = m.context_length ?? m.top_provider?.context_length ?? null;
+    const maxOutputTokens =
+      m.top_provider?.max_completion_tokens ?? m.max_completion_tokens ?? m.max_tokens ?? null;
+
     return {
       provider: provider.id,
       subProvider,
-      id: m.id,
-      name: (m as { name?: string }).name || m.id,
-      fullId: `${provider.id}/${m.id}`,
+      id,
+      name: m.name || id,
+      fullId: `${provider.id}/${id}`,
       created: m.created || 0,
       ownedBy,
+      contextLength,
+      maxOutputTokens,
+      ...(Array.isArray(m.supported_parameters)
+        ? { supportedParameters: m.supported_parameters }
+        : {}),
+      ...(m.pricing ? { pricing: m.pricing } : {}),
+      ...(m.isFree !== undefined ? { isFree: Boolean(m.isFree) } : {}),
     };
   });
 }
@@ -76,7 +134,7 @@ export class ModelCache {
   private readonly config: GatewayConfig;
   private readonly intervalMs: number;
   private readonly fetcher: ProviderModelsFetcher;
-  private readonly validationResults?: Map<ProviderId, ProviderValidationResult>;
+  private validationResults?: Map<ProviderId, ProviderValidationResult>;
   private readonly entries = new Map<ProviderId, ProviderCacheEntry>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
@@ -118,6 +176,19 @@ export class ModelCache {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+  }
+
+  setValidationResults(results: Map<ProviderId, ProviderValidationResult>): void {
+    this.validationResults = results;
+    for (const [id, result] of results.entries()) {
+      if (!result.active) {
+        this.entries.set(id, {
+          models: [],
+          lastUpdatedAt: null,
+          lastError: null,
+        });
+      }
     }
   }
 

@@ -3,15 +3,18 @@ import type OpenAI from "openai";
 import {
   anthropicResponseToOpenAI,
   createAnthropicClient,
+  isTransientError,
   openAIRequestToAnthropic,
   resolveTarget,
   streamAnthropicToOpenAISSE,
   withOpenAIProvider,
   type GatewayConfig,
+  type ProviderConfig,
   type ProviderId,
   type ProviderValidationResult,
 } from "@gateway/shared";
 import { ensureProviderActive, sendUpstreamError } from "../middleware/auth.js";
+import type { UsageTracker } from "../services/usageTracker.js";
 
 function initSSE(res: Response): void {
   res.status(200);
@@ -21,9 +24,53 @@ function initSSE(res: Response): void {
   res.flushHeaders();
 }
 
+function isStreamOptionsUnsupported(err: unknown): boolean {
+  const msg = String((err as { message?: string })?.message ?? "").toLowerCase();
+  const status = (err as { status?: number })?.status;
+  return status === 400 && msg.includes("stream_options");
+}
+
+async function createOpenAIStreamWithUsage(
+  provider: ProviderConfig,
+  params: OpenAI.Chat.ChatCompletionCreateParams
+): Promise<AsyncIterable<OpenAI.Chat.ChatCompletionChunk>> {
+  const withUsage: OpenAI.Chat.ChatCompletionCreateParamsStreaming = {
+    ...params,
+    stream: true,
+    stream_options: params.stream_options ?? { include_usage: true },
+  };
+  try {
+    return await withOpenAIProvider(provider, (client) =>
+      client.chat.completions.create(withUsage)
+    );
+  } catch (err) {
+    if (!params.stream_options && isStreamOptionsUnsupported(err)) {
+      return await withOpenAIProvider(provider, (client) =>
+        client.chat.completions.create({ ...params, stream: true })
+      );
+    }
+    throw err;
+  }
+}
+
+function getFailoverProviders(
+  config: GatewayConfig,
+  primaryId: ProviderId,
+  pinned: boolean,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): ProviderConfig[] {
+  if (!config.providerFailover || pinned) return [];
+  return Object.values(config.providers).filter((p) => {
+    if (p.id === primaryId) return false;
+    if (validationResults) return Boolean(validationResults.get(p.id)?.active);
+    return Boolean(p.apiKey || p.anonymousFallback);
+  });
+}
+
 export function createOpenAIRouter(
   config: GatewayConfig,
-  validationResults?: Map<ProviderId, ProviderValidationResult>
+  validationResults?: Map<ProviderId, ProviderValidationResult>,
+  usageTracker?: UsageTracker
 ): Router {
   const router = Router();
 
@@ -31,61 +78,103 @@ export function createOpenAIRouter(
     const body = req.body as OpenAI.Chat.ChatCompletionCreateParams;
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
-    const { provider, model } = resolveTarget(config, body?.model, headerProvider);
-    if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
+    const target = resolveTarget(config, body?.model, headerProvider);
+    if (!ensureProviderActive(req, res, target.provider.id, validationResults)) return;
 
-    try {
-      if (provider.type === "anthropic") {
-        const client = createAnthropicClient(provider);
-        const anthropicReq = openAIRequestToAnthropic(body, model);
+    const candidates = [
+      target.provider,
+      ...getFailoverProviders(config, target.provider.id, target.pinned, validationResults),
+    ];
 
-        if (body.stream) {
-          initSSE(res);
-          const stream = await client.messages.create({ ...anthropicReq, stream: true });
-          await streamAnthropicToOpenAISSE(stream, body.model || model, (chunk) => {
-            if (res.writableEnded) return;
-            res.write(
-              chunk === "[DONE]" ? "data: [DONE]\n\n" : `data: ${JSON.stringify(chunk)}\n\n`
-            );
+    let lastErr: unknown;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const provider = candidates[i];
+      const model = i === 0 ? target.model : body.model || config.defaultModel;
+
+      try {
+        if (provider.type === "anthropic") {
+          const client = createAnthropicClient(provider);
+          const anthropicReq = openAIRequestToAnthropic(body, model);
+
+          if (body.stream) {
+            const stream = await client.messages.create({ ...anthropicReq, stream: true });
+            initSSE(res);
+            let inputTokens = 0;
+            let outputTokens = 0;
+            await streamAnthropicToOpenAISSE(stream, body.model || model, (chunk) => {
+              if (chunk !== "[DONE]" && chunk.usage) {
+                inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+                outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+              }
+              if (res.writableEnded) return;
+              res.write(
+                chunk === "[DONE]" ? "data: [DONE]\n\n" : `data: ${JSON.stringify(chunk)}\n\n`
+              );
+            });
+            usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
+            res.end();
+            return;
+          }
+
+          const response = await client.messages.create({ ...anthropicReq, stream: false });
+          const converted = anthropicResponseToOpenAI(response, body.model || model);
+          usageTracker?.record({
+            provider: provider.id,
+            inputTokens: converted.usage?.prompt_tokens,
+            outputTokens: converted.usage?.completion_tokens,
           });
-          res.end();
+          res.json(converted);
           return;
         }
 
-        const response = await client.messages.create({ ...anthropicReq, stream: false });
-        res.json(anthropicResponseToOpenAI(response, body.model || model));
-        return;
-      }
+        const upstreamParams: OpenAI.Chat.ChatCompletionCreateParams = {
+          ...body,
+          model,
+        };
 
-      // OpenAI-compatible upstream (Kilo, OpenRouter, OpenAI, DeepSeek, Groq, Mistral, Gemini)
-      const upstreamParams: OpenAI.Chat.ChatCompletionCreateParams = {
-        ...body,
-        model,
-      };
+        if (body.stream) {
+          const stream = await createOpenAIStreamWithUsage(provider, upstreamParams);
+          initSSE(res);
+          let inputTokens = 0;
+          let outputTokens = 0;
+          for await (const chunk of stream) {
+            if (chunk.usage) {
+              inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+              outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+            }
+            if (res.writableEnded) break;
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          }
+          usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
+          if (!res.writableEnded) {
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }
+          return;
+        }
 
-      if (body.stream) {
-        initSSE(res);
-        const stream = await withOpenAIProvider(provider, (client) =>
-          client.chat.completions.create({ ...upstreamParams, stream: true })
+        const completion = await withOpenAIProvider(provider, (client) =>
+          client.chat.completions.create({ ...upstreamParams, stream: false })
         );
-        for await (const chunk of stream) {
-          if (res.writableEnded) break;
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        usageTracker?.record({
+          provider: provider.id,
+          inputTokens: completion.usage?.prompt_tokens,
+          outputTokens: completion.usage?.completion_tokens,
+        });
+        res.json(completion);
+        return;
+      } catch (err) {
+        lastErr = err;
+        usageTracker?.record({ provider: provider.id, error: true });
+        if (!res.headersSent && i < candidates.length - 1 && isTransientError(err)) {
+          continue;
         }
-        if (!res.writableEnded) {
-          res.write("data: [DONE]\n\n");
-          res.end();
-        }
+        sendUpstreamError(req, res, err);
         return;
       }
-
-      const completion = await withOpenAIProvider(provider, (client) =>
-        client.chat.completions.create({ ...upstreamParams, stream: false })
-      );
-      res.json(completion);
-    } catch (err) {
-      sendUpstreamError(req, res, err);
     }
+
+    sendUpstreamError(req, res, lastErr);
   });
 
   // Legacy OpenAI /v1/completions endpoint (tries native /completions, falls back to chat/completions adapter)
@@ -107,10 +196,17 @@ export function createOpenAIRouter(
               client.completions.create({ ...body, model, stream: true })
             );
             initSSE(res);
+            let inputTokens = 0;
+            let outputTokens = 0;
             for await (const chunk of stream) {
+              if (chunk.usage) {
+                inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+                outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+              }
               if (res.writableEnded) break;
               res.write(`data: ${JSON.stringify(chunk)}\n\n`);
             }
+            usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
             if (!res.writableEnded) {
               res.write("data: [DONE]\n\n");
               res.end();
@@ -121,6 +217,11 @@ export function createOpenAIRouter(
           const result = await withOpenAIProvider(provider, (client) =>
             client.completions.create({ ...body, model, stream: false })
           );
+          usageTracker?.record({
+            provider: provider.id,
+            inputTokens: result.usage?.prompt_tokens,
+            outputTokens: result.usage?.completion_tokens,
+          });
           res.json(result);
           return;
         } catch (nativeErr) {
@@ -149,14 +250,18 @@ export function createOpenAIRouter(
       };
 
       if (body.stream) {
+        const stream = await createOpenAIStreamWithUsage(provider, chatReq);
         initSSE(res);
-        const stream = await withOpenAIProvider(provider, (client) =>
-          client.chat.completions.create({ ...chatReq, stream: true })
-        );
+        let inputTokens = 0;
+        let outputTokens = 0;
         for await (const chunk of stream) {
           if (res.writableEnded) break;
+          if (chunk.usage) {
+            inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
+            outputTokens = chunk.usage.completion_tokens ?? outputTokens;
+          }
           const choice = chunk.choices?.[0];
-          const adapted = {
+          const adapted: Record<string, unknown> = {
             id: chunk.id,
             object: "text_completion",
             created: chunk.created,
@@ -170,8 +275,12 @@ export function createOpenAIRouter(
               },
             ],
           };
+          if (chunk.usage) {
+            adapted.usage = chunk.usage;
+          }
           res.write(`data: ${JSON.stringify(adapted)}\n\n`);
         }
+        usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
         if (!res.writableEnded) {
           res.write("data: [DONE]\n\n");
           res.end();
@@ -183,6 +292,11 @@ export function createOpenAIRouter(
         client.chat.completions.create({ ...chatReq, stream: false })
       );
       const first = chatRes.choices[0];
+      usageTracker?.record({
+        provider: provider.id,
+        inputTokens: chatRes.usage?.prompt_tokens,
+        outputTokens: chatRes.usage?.completion_tokens,
+      });
       res.json({
         id: chatRes.id,
         object: "text_completion",
@@ -199,6 +313,7 @@ export function createOpenAIRouter(
         usage: chatRes.usage,
       });
     } catch (err) {
+      usageTracker?.record({ provider: provider.id, error: true });
       sendUpstreamError(req, res, err);
     }
   });
@@ -223,8 +338,13 @@ export function createOpenAIRouter(
       const embeddings = await withOpenAIProvider(provider, (client) =>
         client.embeddings.create({ ...body, model })
       );
+      usageTracker?.record({
+        provider: provider.id,
+        inputTokens: embeddings.usage?.prompt_tokens,
+      });
       res.json(embeddings);
     } catch (err) {
+      usageTracker?.record({ provider: provider.id, error: true });
       sendUpstreamError(req, res, err);
     }
   });

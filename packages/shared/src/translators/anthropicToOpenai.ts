@@ -91,6 +91,27 @@ export function anthropicRequestToOpenAI(
                 image_url: { url: block.source.url },
               });
             }
+          } else if (block.type === "document") {
+            const docSource = block.source as {
+              type: string;
+              media_type?: string;
+              data?: string;
+              url?: string;
+            };
+            if (docSource.type === "base64" && docSource.data) {
+              const mediaType = docSource.media_type || "application/pdf";
+              parts.push({
+                type: "file",
+                file: {
+                  filename: "document.pdf",
+                  file_data: `data:${mediaType};base64,${docSource.data}`,
+                },
+              });
+            } else if (docSource.type === "text" && docSource.data) {
+              parts.push({ type: "text", text: docSource.data });
+            } else if (docSource.type === "url" && docSource.url) {
+              parts.push({ type: "text", text: `[Document URL: ${docSource.url}]` });
+            }
           }
         }
         if (parts.length === 1 && parts[0].type === "text") {
@@ -140,10 +161,54 @@ export function anthropicRequestToOpenAI(
   const reqExtras = req as Anthropic.MessageCreateParams & {
     temperature?: number;
     top_p?: number;
+    top_k?: number;
+    seed?: number;
+    frequency_penalty?: number;
+    presence_penalty?: number;
+    response_format?: OpenAI.Chat.ChatCompletionCreateParams["response_format"];
   };
   if (reqExtras.temperature !== undefined) openaiReq.temperature = reqExtras.temperature;
   if (reqExtras.top_p !== undefined) openaiReq.top_p = reqExtras.top_p;
+  if (reqExtras.seed !== undefined) openaiReq.seed = reqExtras.seed;
+  if (reqExtras.frequency_penalty !== undefined) {
+    openaiReq.frequency_penalty = reqExtras.frequency_penalty;
+  }
+  if (reqExtras.presence_penalty !== undefined) {
+    openaiReq.presence_penalty = reqExtras.presence_penalty;
+  }
+  if (reqExtras.response_format !== undefined) {
+    openaiReq.response_format = reqExtras.response_format;
+  }
+  if (reqExtras.top_k !== undefined) {
+    (openaiReq as unknown as Record<string, unknown>).top_k = reqExtras.top_k;
+  }
   if (req.stop_sequences?.length) openaiReq.stop = req.stop_sequences;
+
+  if (req.thinking) {
+    if (req.thinking.type === "disabled") {
+      openaiReq.reasoning_effort = "none";
+    } else if (req.thinking.type === "enabled") {
+      const budget = req.thinking.budget_tokens;
+      openaiReq.reasoning_effort =
+        budget <= 2048 ? "low" : budget <= 8192 ? "medium" : "high";
+    }
+  }
+
+  if (req.output_config?.effort) {
+    const effort = req.output_config.effort;
+    openaiReq.reasoning_effort = effort === "max" ? "high" : effort;
+  }
+
+  if (req.output_config?.format?.type === "json_schema" && !openaiReq.response_format) {
+    openaiReq.response_format = {
+      type: "json_schema",
+      json_schema: {
+        name: "structured_output",
+        schema: req.output_config.format.schema,
+        strict: true,
+      },
+    };
+  }
 
   if (req.tools?.length) {
     openaiReq.tools = req.tools
@@ -418,6 +483,7 @@ export async function streamOpenAIToAnthropicSSE(
       stop_sequence: null,
     },
     usage: {
+      input_tokens: inputTokens,
       output_tokens: outputTokens,
     },
   });

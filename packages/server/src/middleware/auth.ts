@@ -52,8 +52,16 @@ export function sendUpstreamError(
 }
 
 export function createAuthMiddleware(config: GatewayConfig) {
+  const allowedKeys = new Set(
+    config.gatewayApiKeys?.length
+      ? config.gatewayApiKeys
+      : config.gatewayApiKey
+        ? [config.gatewayApiKey]
+        : []
+  );
+
   return (req: Request, res: Response, next: NextFunction): void => {
-    if (!config.gatewayApiKey) {
+    if (allowedKeys.size === 0) {
       next();
       return;
     }
@@ -63,7 +71,7 @@ export function createAuthMiddleware(config: GatewayConfig) {
     const xApiKey = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"].trim() : "";
     const token = bearer || xApiKey;
 
-    if (token !== config.gatewayApiKey) {
+    if (!token || !allowedKeys.has(token)) {
       sendUpstreamError(req, res, { status: 401, message: "Invalid gateway API key" }, 401);
       return;
     }

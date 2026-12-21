@@ -11,6 +11,11 @@ function toOpenAIModel(m: CachedModel) {
     owned_by: m.ownedBy,
     provider: m.provider,
     sub_provider: m.subProvider,
+    ...(m.contextLength !== undefined ? { context_length: m.contextLength } : {}),
+    ...(m.maxOutputTokens !== undefined ? { max_output_tokens: m.maxOutputTokens } : {}),
+    ...(m.supportedParameters ? { supported_parameters: m.supportedParameters } : {}),
+    ...(m.pricing !== undefined ? { pricing: m.pricing } : {}),
+    ...(m.isFree !== undefined ? { is_free: m.isFree } : {}),
   };
 }
 
@@ -22,6 +27,8 @@ function toAnthropicModel(m: CachedModel) {
     created_at: m.created ? new Date(m.created * 1000).toISOString() : "1970-01-01T00:00:00.000Z",
     provider: m.provider,
     sub_provider: m.subProvider,
+    ...(m.contextLength !== undefined ? { context_length: m.contextLength } : {}),
+    ...(m.maxOutputTokens !== undefined ? { max_output_tokens: m.maxOutputTokens } : {}),
   };
 }
 

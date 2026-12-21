@@ -10,12 +10,14 @@ import {
   openAIResponseToAnthropic,
   resolveTarget,
   streamOpenAIToAnthropicSSE,
+  withOpenAIProvider,
   type CachedModel,
   type UnifiedModelsCatalog,
 } from "@gateway/shared";
 import { createApp } from "./app.js";
 import { DEFAULT_MODEL_REFRESH_INTERVAL_MS, ModelCache } from "./services/modelCache.js";
 import { validateAllProviders } from "./services/providerValidator.js";
+import { UsageTracker } from "./services/usageTracker.js";
 
 describe("gateway config and routing", () => {
   it("resolves default provider and prefix overrides", () => {
@@ -71,6 +73,68 @@ describe("protocol translators", () => {
     assert.equal(openaiReq.messages[1]?.role, "user");
     assert.equal(openaiReq.tools?.length, 1);
     assert.equal(openaiReq.tool_choice, "auto");
+  });
+
+  it("translates top_k, penalties, thinking/output_config, and PDF document blocks", () => {
+    const reqWithExtras = {
+      model: "kilo-auto/free",
+      max_tokens: 512,
+      top_k: 40,
+      seed: 42,
+      frequency_penalty: 0.2,
+      thinking: { type: "enabled" as const, budget_tokens: 4096 },
+      output_config: {
+        format: {
+          type: "json_schema" as const,
+          schema: { type: "object", properties: { ok: { type: "boolean" } } },
+        },
+      },
+      messages: [
+        {
+          role: "user" as const,
+          content: [
+            {
+              type: "document" as const,
+              source: {
+                type: "base64" as const,
+                media_type: "application/pdf" as const,
+                data: "JVBERi0xLjQ=",
+              },
+            },
+            { type: "text" as const, text: "Summarize" },
+          ],
+        },
+      ],
+    };
+
+    const openaiReq = anthropicRequestToOpenAI(reqWithExtras, "kilo-auto/free") as unknown as Record<
+      string,
+      unknown
+    >;
+    assert.equal(openaiReq.top_k, 40);
+    assert.equal(openaiReq.seed, 42);
+    assert.equal(openaiReq.frequency_penalty, 0.2);
+    assert.equal(openaiReq.reasoning_effort, "medium");
+    assert.deepEqual((openaiReq.response_format as { type: string }).type, "json_schema");
+    const userContent = (openaiReq.messages as Array<{ content: Array<{ type: string }> }>)[0]
+      ?.content;
+    assert.equal(userContent[0]?.type, "file");
+    assert.equal(userContent[1]?.type, "text");
+
+    const anthropicBack = openAIRequestToAnthropic(
+      {
+        model: "claude-sonnet-4",
+        reasoning_effort: "high",
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "test", schema: { type: "object" } },
+        },
+        messages: [{ role: "user", content: "hi" }],
+      },
+      "claude-sonnet-4"
+    );
+    assert.equal(anthropicBack.output_config?.effort, "high");
+    assert.equal(anthropicBack.output_config?.format?.type, "json_schema");
   });
 
   it("converts OpenAI ChatCompletion response to Anthropic Message", () => {
@@ -464,6 +528,122 @@ describe("HTTP endpoints (offline)", () => {
         }),
       });
       assert.equal(blockedSkipped.status, 503);
+    } finally {
+      cache.stop();
+      server.close();
+    }
+  });
+
+  it("retries transient 429/503 errors, tracks usage, supports multi-keys and /admin/revalidate", async () => {
+    const cfg = loadConfig({
+      GATEWAY_API_KEYS: "key-alpha,key-beta",
+      KILO_BASE_URL: "https://kilo.example.test/api/openrouter",
+      OPENAI_BASE_URL: "https://openai.example.test/v1",
+      OPENAI_API_KEY: "sk-valid",
+    });
+
+    // Transient retry check on withOpenAIProvider
+    let attempts = 0;
+    const retryResult = await withOpenAIProvider(
+      cfg.providers.kilo,
+      async () => {
+        attempts += 1;
+        if (attempts < 2) {
+          throw Object.assign(new Error("Rate limited"), { status: 429 });
+        }
+        return "recovered";
+      },
+      { maxRetries: 2 }
+    );
+    assert.equal(retryResult, "recovered");
+    assert.equal(attempts, 2);
+
+    let openaiUp = false;
+    const probeFn = async (provider: { id: string }) => {
+      if (provider.id === "kilo") {
+        return { reachable: true, authenticated: true, reason: "ok" };
+      }
+      if (provider.id === "openai") {
+        return openaiUp
+          ? { reachable: true, authenticated: true, reason: "back online" }
+          : { reachable: false, authenticated: false, reason: "booting" };
+      }
+      return { reachable: true, authenticated: false, reason: "401" };
+    };
+
+    const validationResults = await validateAllProviders(cfg, { probe: probeFn });
+    assert.equal(validationResults.get("openai")?.status, "unavailable");
+
+    const tracker = new UsageTracker();
+    tracker.record({ provider: "kilo", inputTokens: 12, outputTokens: 8 });
+
+    const cache = new ModelCache(cfg, {
+      validationResults,
+      fetcher: async (provider) => [
+        {
+          provider: provider.id,
+          subProvider: null,
+          id: `${provider.id}-m1`,
+          name: `${provider.id} M1`,
+          fullId: `${provider.id}/${provider.id}-m1`,
+          created: 0,
+          ownedBy: provider.id,
+          contextLength: 128000,
+          maxOutputTokens: 8192,
+          isFree: provider.id === "kilo",
+        },
+      ],
+    });
+    await cache.refreshAll();
+
+    const app = createApp(cfg, {
+      modelCache: cache,
+      startModelCache: false,
+      validationResults,
+      usageTracker: tracker,
+      probe: probeFn,
+    });
+    const server = await new Promise<import("node:http").Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const url = `http://127.0.0.1:${addr.port}`;
+
+      const usageRes = await fetch(`${url}/usage`, {
+        headers: { Authorization: "Bearer key-beta" },
+      });
+      assert.equal(usageRes.status, 200);
+      const usageJson = (await usageRes.json()) as {
+        totals: { totalTokens: number; requests: number };
+      };
+      assert.equal(usageJson.totals.requests, 1);
+      assert.equal(usageJson.totals.totalTokens, 20);
+
+      // Enriched model limits exposed on /v1/models
+      const modelsRes = await fetch(`${url}/v1/models`, {
+        headers: { Authorization: "Bearer key-alpha" },
+      });
+      const modelsJson = (await modelsRes.json()) as {
+        data: Array<{ context_length?: number; max_output_tokens?: number; is_free?: boolean }>;
+      };
+      assert.equal(modelsJson.data[0]?.context_length, 128000);
+      assert.equal(modelsJson.data[0]?.max_output_tokens, 8192);
+      assert.equal(modelsJson.data[0]?.is_free, true);
+
+      // Revalidate after OpenAI recovers
+      openaiUp = true;
+      const revalRes = await fetch(`${url}/admin/revalidate`, {
+        method: "POST",
+        headers: { Authorization: "Bearer key-alpha" },
+      });
+      assert.equal(revalRes.status, 200);
+      assert.equal(validationResults.get("openai")?.active, true);
+
+      const catalogAfter = await cache.getCatalog();
+      assert.equal(catalogAfter.total, 2);
     } finally {
       cache.stop();
       server.close();
