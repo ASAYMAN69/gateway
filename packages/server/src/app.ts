@@ -1,6 +1,6 @@
 import express, { type Express } from "express";
 import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
-import { createAuthMiddleware, isGatewayAuthorized } from "./middleware/auth.js";
+import { createAuthMiddleware } from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
 import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
 import { createOpenAIRouter } from "./routes/openai.js";
@@ -52,7 +52,9 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   }
 
-  app.get("/", (_req, res) => {
+  const auth = createAuthMiddleware(config);
+
+  app.get("/", auth, (_req, res) => {
     res.json({
       name: "Unified Anthropic + OpenAI Gateway",
       status: "ok",
@@ -67,12 +69,7 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   });
 
-  app.get("/health", (req, res) => {
-    if (!isGatewayAuthorized(req, config)) {
-      res.json({ status: "ok" });
-      return;
-    }
-
+  app.get("/health", auth, (_req, res) => {
     const providers = Object.values(config.providers).map((p) => {
       const validation = validationResults.get(p.id);
       return {
@@ -93,8 +90,6 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
     res.json({ status: "ok", defaultProvider: config.defaultProvider, providers });
   });
-
-  const auth = createAuthMiddleware(config);
   const modelsRouter = createModelsRouter(config, modelCache);
   const openaiRouter = createOpenAIRouter(config, validationResults, usageTracker, modelCache);
   const anthropicRouter = createAnthropicRouter(

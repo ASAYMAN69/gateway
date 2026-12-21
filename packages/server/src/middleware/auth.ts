@@ -1,7 +1,9 @@
 import type { NextFunction, Request, Response } from "express";
 import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
 
-export function isAnthropicRequest(req: Request): boolean {
+export function isAnthropicRequest(req: Request, res?: Response): boolean {
+  if (res?.locals?.responseFormat === "anthropic") return true;
+  if (res?.locals?.responseFormat === "openai") return false;
   return (
     Boolean(req.headers["anthropic-version"]) ||
     req.originalUrl.startsWith("/anthropic") ||
@@ -65,7 +67,7 @@ export function sendUpstreamError(
 
   if (res.headersSent) {
     if (!res.writableEnded) {
-      if (isAnthropicRequest(req)) {
+      if (isAnthropicRequest(req, res)) {
         res.write(
           `event: error\ndata: ${JSON.stringify({
             type: "error",
@@ -80,7 +82,7 @@ export function sendUpstreamError(
     return;
   }
 
-  if (isAnthropicRequest(req)) {
+  if (isAnthropicRequest(req, res)) {
     res.status(status).json({
       type: "error",
       error: {

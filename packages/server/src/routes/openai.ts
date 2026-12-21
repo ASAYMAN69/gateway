@@ -1,15 +1,9 @@
 import { Router, type Request, type Response } from "express";
 import type OpenAI from "openai";
 import {
-  anthropicResponseToOpenAI,
-  isTransientError,
-  openAIRequestToAnthropic,
   resolveTarget,
-  streamAnthropicToOpenAISSE,
-  withAnthropicProvider,
   withOpenAIProvider,
   type GatewayConfig,
-  type ProviderConfig,
   type ProviderId,
   type ProviderValidationResult,
 } from "@gateway/shared";
@@ -18,89 +12,14 @@ import {
   ensureProviderActive,
   sendUpstreamError,
 } from "../middleware/auth.js";
+import {
+  createOpenAIStreamWithUsage,
+  handleUnifiedChat,
+  initSSE,
+  isStreamOptionsUnsupported,
+} from "../services/chatHandler.js";
 import type { ModelCache } from "../services/modelCache.js";
 import type { UsageTracker } from "../services/usageTracker.js";
-
-function initSSE(res: Response): void {
-  res.status(200);
-  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Cache-Control", "no-cache, no-transform");
-  res.setHeader("Connection", "keep-alive");
-  res.flushHeaders();
-}
-
-function isStreamOptionsUnsupported(err: unknown): boolean {
-  const msg = String((err as { message?: string })?.message ?? "").toLowerCase();
-  const status = (err as { status?: number })?.status;
-  return (
-    (status === 400 || status === 422) &&
-    (msg.includes("stream_options") || msg.includes("include_usage"))
-  );
-}
-
-async function createOpenAIStreamWithUsage(
-  provider: ProviderConfig,
-  params: OpenAI.Chat.ChatCompletionCreateParams,
-  options?: {
-    validationResults?: Map<ProviderId, ProviderValidationResult>;
-    signal?: AbortSignal;
-  }
-): Promise<AsyncIterable<OpenAI.Chat.ChatCompletionChunk>> {
-  const withUsage: OpenAI.Chat.ChatCompletionCreateParamsStreaming = {
-    ...params,
-    stream: true,
-    stream_options: params.stream_options ?? { include_usage: true },
-  };
-  try {
-    return await withOpenAIProvider(
-      provider,
-      (client) => client.chat.completions.create(withUsage, { signal: options?.signal }),
-      options
-    );
-  } catch (err) {
-    if (!params.stream_options && isStreamOptionsUnsupported(err)) {
-      return await withOpenAIProvider(
-        provider,
-        (client) =>
-          client.chat.completions.create({ ...params, stream: true }, { signal: options?.signal }),
-        options
-      );
-    }
-    throw err;
-  }
-}
-
-async function getFailoverCandidates(
-  config: GatewayConfig,
-  primaryId: ProviderId,
-  requestedModel: string,
-  pinned: boolean,
-  validationResults?: Map<ProviderId, ProviderValidationResult>,
-  modelCache?: ModelCache
-): Promise<Array<{ provider: ProviderConfig; model: string }>> {
-  if (!config.providerFailover || pinned) return [];
-
-  const candidates: Array<{ provider: ProviderConfig; model: string }> = [];
-  for (const p of Object.values(config.providers)) {
-    if (p.id === primaryId) continue;
-    const isActive =
-      validationResults && validationResults.size > 0
-        ? Boolean(validationResults.get(p.id)?.active)
-        : Boolean(p.apiKey || p.anonymousFallback);
-    if (!isActive) continue;
-
-    if (modelCache) {
-      const models = await modelCache.getProviderModels(p.id);
-      const exact = models.find((m) => m.id === requestedModel);
-      if (exact) {
-        candidates.push({ provider: p, model: exact.id });
-      }
-    } else if (p.id === "kilo" || p.id === "openrouter") {
-      candidates.push({ provider: p, model: requestedModel });
-    }
-  }
-  return candidates;
-}
 
 export function createOpenAIRouter(
   config: GatewayConfig,
@@ -110,146 +29,15 @@ export function createOpenAIRouter(
 ): Router {
   const router = Router();
 
-  router.post("/chat/completions", async (req: Request, res: Response) => {
-    const body = req.body as OpenAI.Chat.ChatCompletionCreateParams | undefined;
-    if (!body || !Array.isArray(body.messages) || body.messages.length === 0) {
-      sendUpstreamError(
-        req,
-        res,
-        { status: 400, message: "Request body must include a non-empty 'messages' array" },
-        400
-      );
-      return;
-    }
-
-    const headerProvider =
-      typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
-    const target = resolveTarget(config, body.model, headerProvider);
-    if (!ensureProviderActive(req, res, target.provider.id, validationResults)) return;
-
-    const { signal, cleanup } = attachDisconnectAbort(res);
-    const failover = await getFailoverCandidates(
+  router.post("/chat/completions", (req: Request, res: Response) =>
+    handleUnifiedChat(req, res, {
       config,
-      target.provider.id,
-      target.model,
-      target.pinned,
+      defaultFormat: "openai",
       validationResults,
-      modelCache
-    );
-    const candidates = [{ provider: target.provider, model: target.model }, ...failover];
-
-    let lastErr: unknown;
-    try {
-      for (let i = 0; i < candidates.length; i += 1) {
-        const { provider, model } = candidates[i];
-
-        try {
-          if (provider.type === "anthropic") {
-            const anthropicReq = openAIRequestToAnthropic(body, model);
-
-            if (body.stream) {
-              const stream = await withAnthropicProvider(
-                provider,
-                (client) =>
-                  client.messages.create({ ...anthropicReq, stream: true }, { signal }),
-                { validationResults, signal }
-              );
-              initSSE(res);
-              let inputTokens = 0;
-              let outputTokens = 0;
-              await streamAnthropicToOpenAISSE(stream, body.model || model, (chunk) => {
-                if (chunk !== "[DONE]" && chunk.usage) {
-                  inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
-                  outputTokens = chunk.usage.completion_tokens ?? outputTokens;
-                }
-                if (signal.aborted || res.writableEnded) return;
-                res.write(
-                  chunk === "[DONE]" ? "data: [DONE]\n\n" : `data: ${JSON.stringify(chunk)}\n\n`
-                );
-              });
-              usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
-              if (!res.writableEnded) res.end();
-              return;
-            }
-
-            const response = await withAnthropicProvider(
-              provider,
-              (client) =>
-                client.messages.create({ ...anthropicReq, stream: false }, { signal }),
-              { validationResults, signal }
-            );
-            const converted = anthropicResponseToOpenAI(response, body.model || model);
-            usageTracker?.record({
-              provider: provider.id,
-              inputTokens: converted.usage?.prompt_tokens,
-              outputTokens: converted.usage?.completion_tokens,
-            });
-            res.json(converted);
-            return;
-          }
-
-          const upstreamParams: OpenAI.Chat.ChatCompletionCreateParams = {
-            ...body,
-            model,
-          };
-
-          if (body.stream) {
-            const stream = await createOpenAIStreamWithUsage(provider, upstreamParams, {
-              validationResults,
-              signal,
-            });
-            initSSE(res);
-            let inputTokens = 0;
-            let outputTokens = 0;
-            for await (const chunk of stream) {
-              if (chunk.usage) {
-                inputTokens = chunk.usage.prompt_tokens ?? inputTokens;
-                outputTokens = chunk.usage.completion_tokens ?? outputTokens;
-              }
-              if (signal.aborted || res.writableEnded) break;
-              res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-            }
-            usageTracker?.record({ provider: provider.id, inputTokens, outputTokens });
-            if (!signal.aborted && !res.writableEnded) {
-              res.write("data: [DONE]\n\n");
-              res.end();
-            }
-            return;
-          }
-
-          const completion = await withOpenAIProvider(
-            provider,
-            (client) =>
-              client.chat.completions.create(
-                { ...upstreamParams, stream: false },
-                { signal }
-              ),
-            { validationResults, signal }
-          );
-          usageTracker?.record({
-            provider: provider.id,
-            inputTokens: completion.usage?.prompt_tokens,
-            outputTokens: completion.usage?.completion_tokens,
-          });
-          res.json(completion);
-          return;
-        } catch (err) {
-          lastErr = err;
-          if (signal.aborted) return;
-          usageTracker?.record({ provider: provider.id, error: true });
-          if (!res.headersSent && i < candidates.length - 1 && isTransientError(err)) {
-            continue;
-          }
-          sendUpstreamError(req, res, err);
-          return;
-        }
-      }
-
-      sendUpstreamError(req, res, lastErr);
-    } finally {
-      cleanup();
-    }
-  });
+      usageTracker,
+      modelCache,
+    })
+  );
 
   // Legacy OpenAI /v1/completions endpoint (tries native /completions, falls back to chat/completions adapter)
   router.post("/completions", async (req: Request, res: Response) => {

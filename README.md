@@ -39,6 +39,11 @@ Requests route to `DEFAULT_PROVIDER` (`kilo` by default) unless:
 - An `x-provider: <provider>` header is sent (`kilo`, `openrouter`, `openai`, `anthropic`, `deepseek`, `groq`, `mistral`, `gemini`), or
 - The `model` includes a configured provider prefix such as `openrouter/anthropic/claude-3.5-sonnet` or `openai/gpt-4o`.
 
+## Authentication & Cross-Protocol Translation
+
+- **Gateway Secret (`.env`)**: Set `GATEWAY_API_KEY` (or comma-separated `GATEWAY_API_KEYS`). When configured, **every** endpoint (`/`, `/health`, `/models`, `/usage`, `/admin/revalidate`, `/v1/*`) requires `Authorization: Bearer <secret>` or `x-api-key: <secret>`.
+- **Automatic Bidirectional Translation**: Both `/v1/chat/completions` and `/v1/messages` detect whether the incoming request body is OpenAI-style or Anthropic-style, translate it for the target upstream provider (`openai-compatible` or `anthropic`), and reply/stream in the same protocol style the caller sent.
+
 ## Startup Credential Validation
 
 On startup/restart, the server validates all providers configured in `.env`:
