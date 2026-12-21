@@ -19,10 +19,18 @@ if (config.gatewayApiKeys.length === 0) {
 
 console.log("[gateway] validating configured providers...");
 const validationResults = await validateAllProviders(config);
+let skippedCount = 0;
 for (const result of validationResults.values()) {
+  if (result.status === "skipped") {
+    skippedCount += 1;
+    continue;
+  }
   console.log(
     `[gateway] provider=${result.id} status=${result.status} active=${result.active} authMode=${result.authMode} (${result.reason})`
   );
+}
+if (skippedCount > 0) {
+  console.log(`[gateway] skipped ${skippedCount} unconfigured providers`);
 }
 
 const app = createApp(config, { validationResults });
