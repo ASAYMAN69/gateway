@@ -26,9 +26,13 @@ function extractToolResultContent(
       .map((block) => {
         if (block.type === "text") return block.text;
         if (block.type === "image") {
-          return block.source.type === "url"
-            ? `[Image: ${block.source.url}]`
-            : `[Image: ${block.source.media_type} omitted]`;
+          if (block.source.type === "url") {
+            return `[Image: ${block.source.url}]`;
+          }
+          if (block.source.type === "base64") {
+            return `[Image: ${block.source.media_type} omitted]`;
+          }
+          return "[Image omitted]";
         }
         return JSON.stringify(block);
       })

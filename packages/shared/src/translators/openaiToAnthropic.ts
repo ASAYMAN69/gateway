@@ -183,12 +183,8 @@ export function openAIRequestToAnthropic(
   }
 
   if (req.reasoning_effort && req.reasoning_effort !== "none") {
-    const effort: "low" | "medium" | "high" =
-      req.reasoning_effort === "minimal"
-        ? "low"
-        : req.reasoning_effort === "xhigh"
-          ? "high"
-          : req.reasoning_effort;
+    const effort: "low" | "medium" | "high" | "xhigh" | "max" =
+      req.reasoning_effort === "minimal" ? "low" : req.reasoning_effort;
     out.output_config = {
       ...(out.output_config ?? {}),
       effort,
