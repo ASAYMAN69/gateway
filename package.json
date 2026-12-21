@@ -10,7 +10,7 @@
     "dev": "npm --workspace=@gateway/server run dev",
     "start": "npm --workspace=@gateway/server run start",
     "build": "npm --workspace=@gateway/shared run build && npm --workspace=@gateway/server run build",
-    "typecheck": "npm --workspace=@gateway/shared run typecheck && npm --workspace=@gateway/server run typecheck",
+    "typecheck": "npm --workspace=@gateway/shared run build && npm --workspace=@gateway/shared run typecheck && npm --workspace=@gateway/server run typecheck",
     "test": "npm --workspace=@gateway/server run test",
     "test:unit": "npm --workspace=@gateway/server run test:unit"
   }
