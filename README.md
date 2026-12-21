@@ -41,7 +41,7 @@ Requests route to `DEFAULT_PROVIDER` (`kilo` by default) unless:
 
 ## Authentication & Cross-Protocol Translation
 
-- **Gateway Secret (`.env`)**: Set `GATEWAY_API_KEY` (or comma-separated `GATEWAY_API_KEYS`). When configured, **every** endpoint (`/`, `/health`, `/models`, `/usage`, `/admin/revalidate`, `/v1/*`) requires `Authorization: Bearer <secret>` or `x-api-key: <secret>`.
+- **Gateway Secret (`.env`)**: `GATEWAY_API_KEY` (or comma-separated `GATEWAY_API_KEYS`) is **required** and fail-closed. Every endpoint (`/`, `/health`, `/models`, `/usage`, `/admin/revalidate`, `/v1/*`, `/openai/v1/*`, `/anthropic/v1/*`) rejects anonymous/unauthenticated requests with `401` and requires `Authorization: Bearer <secret>` or `x-api-key: <secret>`. The server refuses to start if no gateway key is configured in `.env`.
 - **Automatic Bidirectional Translation**: Both `/v1/chat/completions` and `/v1/messages` detect whether the incoming request body is OpenAI-style or Anthropic-style, translate it for the target upstream provider (`openai-compatible` or `anthropic`), and reply/stream in the same protocol style the caller sent.
 
 ## Startup Credential Validation

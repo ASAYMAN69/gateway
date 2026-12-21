@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
 
@@ -19,17 +20,33 @@ export function extractGatewayToken(req: Request): string {
   return bearer || xApiKey;
 }
 
+function constantTimeMatch(candidate: string, allowedKeys: string[]): boolean {
+  const candidateBuf = Buffer.from(candidate, "utf8");
+  let matched = false;
+  for (const key of allowedKeys) {
+    const keyBuf = Buffer.from(key, "utf8");
+    if (keyBuf.length === candidateBuf.length && timingSafeEqual(candidateBuf, keyBuf)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
 export function isGatewayAuthorized(req: Request, config: GatewayConfig): boolean {
-  const allowedKeys = new Set(
-    config.gatewayApiKeys?.length
-      ? config.gatewayApiKeys
-      : config.gatewayApiKey
-        ? [config.gatewayApiKey]
-        : []
+  const allowedKeys = Array.from(
+    new Set(
+      config.gatewayApiKeys?.length
+        ? config.gatewayApiKeys
+        : config.gatewayApiKey
+          ? [config.gatewayApiKey]
+          : []
+    )
   );
-  if (allowedKeys.size === 0) return true;
+  // Fail closed: never allow anonymous/unauthenticated requests to the server
+  if (allowedKeys.length === 0) return false;
   const token = extractGatewayToken(req);
-  return Boolean(token && allowedKeys.has(token));
+  if (!token) return false;
+  return constantTimeMatch(token, allowedKeys);
 }
 
 export function attachDisconnectAbort(res: Response): {
