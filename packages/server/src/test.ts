@@ -11,6 +11,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
 
 const config = loadConfig(process.env);
+const gatewayKey = config.gatewayApiKeys[0];
+if (!gatewayKey) {
+  throw new Error("GATEWAY_API_KEY must be set in .env to run integration tests");
+}
 const app = createApp(config);
 
 const server = await new Promise<import("node:http").Server>((resolve) => {
@@ -27,8 +31,13 @@ const testModel = config.defaultModel;
 console.log(`Testing gateway at ${baseUrl} using model=${testModel}`);
 
 try {
-  // 1. Health check
-  const healthRes = await fetch(`${baseUrl}/health`);
+  // 1. Health check (must fail without key, pass with .env key)
+  const unauthHealth = await fetch(`${baseUrl}/health`);
+  assert.equal(unauthHealth.status, 401);
+
+  const healthRes = await fetch(`${baseUrl}/health`, {
+    headers: { Authorization: `Bearer ${gatewayKey}` },
+  });
   assert.equal(healthRes.status, 200);
   const healthJson = (await healthRes.json()) as { status: string; defaultProvider: string };
   assert.equal(healthJson.status, "ok");
@@ -36,12 +45,12 @@ try {
 
   const openai = new OpenAI({
     baseURL: `${baseUrl}/v1`,
-    apiKey: "gateway-test-key",
+    apiKey: gatewayKey,
   });
 
   const anthropic = new Anthropic({
     baseURL: baseUrl,
-    apiKey: "gateway-test-key",
+    apiKey: gatewayKey,
   });
 
   // 2. OpenAI models.list & models.retrieve

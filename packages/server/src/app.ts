@@ -53,8 +53,10 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   }
 
   const auth = createAuthMiddleware(config);
+  // Enforce .env API key across every endpoint and unknown route (fail closed)
+  app.use(auth);
 
-  app.get("/", auth, (_req, res) => {
+  app.get("/", (_req, res) => {
     res.json({
       name: "Unified Anthropic + OpenAI Gateway",
       status: "ok",
@@ -69,7 +71,7 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   });
 
-  app.get("/health", auth, (_req, res) => {
+  app.get("/health", (_req, res) => {
     const providers = Object.values(config.providers).map((p) => {
       const validation = validationResults.get(p.id);
       return {
@@ -99,15 +101,15 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     modelCache
   );
 
-  app.get("/models", auth, createCatalogHandler(modelCache));
-  app.get("/usage", auth, (_req, res) => {
+  app.get("/models", createCatalogHandler(modelCache));
+  app.get("/usage", (_req, res) => {
     res.json(usageTracker.getSnapshot());
   });
-  app.get("/v1/usage", auth, (_req, res) => {
+  app.get("/v1/usage", (_req, res) => {
     res.json(usageTracker.getSnapshot());
   });
 
-  app.post("/admin/revalidate", auth, async (_req, res) => {
+  app.post("/admin/revalidate", async (_req, res) => {
     const fresh = await validateAllProviders(config, { probe: options?.probe });
     validationResults.clear();
     for (const [id, result] of fresh.entries()) {
@@ -121,9 +123,9 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   });
 
-  app.use("/v1", auth, modelsRouter, openaiRouter, anthropicRouter);
-  app.use("/openai/v1", auth, modelsRouter, openaiRouter);
-  app.use("/anthropic/v1", auth, modelsRouter, anthropicRouter);
+  app.use("/v1", modelsRouter, openaiRouter, anthropicRouter);
+  app.use("/openai/v1", modelsRouter, openaiRouter);
+  app.use("/anthropic/v1", modelsRouter, anthropicRouter);
 
   return app;
 }

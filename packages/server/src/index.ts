@@ -10,6 +10,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
 
 const config = loadConfig(process.env);
+if (config.gatewayApiKeys.length === 0) {
+  console.error(
+    "[gateway] FATAL: GATEWAY_API_KEY (or GATEWAY_API_KEYS) must be set in .env. Refusing to start without API key protection."
+  );
+  process.exit(1);
+}
 
 console.log("[gateway] validating configured providers...");
 const validationResults = await validateAllProviders(config);

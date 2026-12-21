@@ -306,6 +306,7 @@ describe("HTTP endpoints (offline)", () => {
 
   it("caches all enabled providers on a 30s loop and serves /models without on-flight API calls", async () => {
     const cfg = loadConfig({
+      GATEWAY_API_KEY: "test-gw-key",
       ANTHROPIC_API_KEY: "sk-ant-test",
       OPENAI_API_KEY: "sk-openai-test",
     });
@@ -373,7 +374,9 @@ describe("HTTP endpoints (offline)", () => {
       const url = `http://127.0.0.1:${addr.port}`;
 
       // Hit /models multiple times and verify no extra upstream calls occur
-      const catalogRes = await fetch(`${url}/models`);
+      const catalogRes = await fetch(`${url}/models`, {
+        headers: { Authorization: "Bearer test-gw-key" },
+      });
       assert.equal(catalogRes.status, 200);
       const catalog = (await catalogRes.json()) as UnifiedModelsCatalog;
       assert.equal(catalog.refreshIntervalMs, 30_000);
@@ -390,13 +393,17 @@ describe("HTTP endpoints (offline)", () => {
       );
       assert.equal(claudeDirect?.subProvider, null);
 
-      const filteredRes = await fetch(`${url}/v1/models/catalog?provider=kilo&subProvider=anthropic`);
+      const filteredRes = await fetch(`${url}/v1/models/catalog?provider=kilo&subProvider=anthropic`, {
+        headers: { Authorization: "Bearer test-gw-key" },
+      });
       assert.equal(filteredRes.status, 200);
       const filtered = (await filteredRes.json()) as UnifiedModelsCatalog;
       assert.equal(filtered.total, 1);
       assert.equal(filtered.models[0]?.id, "anthropic/claude-opus-5.5");
 
-      const allOpenAIRes = await fetch(`${url}/v1/models?provider=all`);
+      const allOpenAIRes = await fetch(`${url}/v1/models?provider=all`, {
+        headers: { Authorization: "Bearer test-gw-key" },
+      });
       assert.equal(allOpenAIRes.status, 200);
       const allOpenAI = (await allOpenAIRes.json()) as { data: Array<{ id: string }> };
       assert.equal(allOpenAI.data.length, 3);
@@ -411,6 +418,7 @@ describe("HTTP endpoints (offline)", () => {
 
   it("validates providers at startup, skips invalid endpoints, and shuts unauthed providers", async () => {
     const cfg = loadConfig({
+      GATEWAY_API_KEY: "test-gw-key",
       DEFAULT_PROVIDER: "kilo",
       KILO_BASE_URL: "https://kilo.example.test/api/openrouter",
       KILO_API_KEY: "bad-token",
@@ -508,7 +516,9 @@ describe("HTTP endpoints (offline)", () => {
       const url = `http://127.0.0.1:${addr.port}`;
 
       // /health exposes validation states
-      const healthRes = await fetch(`${url}/health`);
+      const healthRes = await fetch(`${url}/health`, {
+        headers: { Authorization: "Bearer test-gw-key" },
+      });
       assert.equal(healthRes.status, 200);
       const health = (await healthRes.json()) as {
         providers: Array<{ id: string; active: boolean; status: string }>;
@@ -519,7 +529,10 @@ describe("HTTP endpoints (offline)", () => {
       // Requests to shut-down provider fail immediately without upstream call
       const blockedOpenAI = await fetch(`${url}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer test-gw-key",
+        },
         body: JSON.stringify({
           model: "openai/gpt-4o",
           messages: [{ role: "user", content: "hi" }],
@@ -531,6 +544,7 @@ describe("HTTP endpoints (offline)", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
+          Authorization: "Bearer test-gw-key",
           "anthropic-version": "2023-06-01",
           "x-provider": "anthropic",
         },
@@ -1125,6 +1139,36 @@ describe("HTTP endpoints (offline)", () => {
       assert.equal(outcome.authenticated, true);
     } finally {
       mockKilo.close();
+    }
+  });
+
+  it("fails closed on every endpoint when GATEWAY_API_KEY is missing or wrong", async () => {
+    const emptyCfg = loadConfig({});
+    const app = createApp(emptyCfg, { startModelCache: false });
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const url = `http://127.0.0.1:${addr.port}`;
+
+      const checks = [
+        fetch(`${url}/`),
+        fetch(`${url}/health`),
+        fetch(`${url}/models`),
+        fetch(`${url}/usage`),
+        fetch(`${url}/v1/models`, { headers: { Authorization: "Bearer anything" } }),
+        fetch(`${url}/admin/revalidate`, { method: "POST" }),
+        fetch(`${url}/nonexistent`),
+      ];
+      const responses = await Promise.all(checks);
+      for (const r of responses) {
+        assert.equal(r.status, 401);
+      }
+    } finally {
+      server.close();
     }
   });
 });
