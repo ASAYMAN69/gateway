@@ -24,6 +24,8 @@ export interface GatewayConfig {
   port: number;
   host: string;
   gatewayApiKey: string;
+  gatewayApiKeys: string[];
+  providerFailover: boolean;
   defaultProvider: ProviderId;
   defaultModel: string;
   providers: Record<ProviderId, ProviderConfig>;
@@ -166,10 +168,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     },
   };
 
+  const singleKey = env.GATEWAY_API_KEY?.trim() || "";
+  const extraKeys = (env.GATEWAY_API_KEYS || "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const gatewayApiKeys = Array.from(
+    new Set([...(singleKey ? [singleKey] : []), ...extraKeys])
+  );
+
   return {
     port: Number(env.PORT || 8787),
     host: env.HOST || "127.0.0.1",
-    gatewayApiKey: env.GATEWAY_API_KEY || "",
+    gatewayApiKey: singleKey,
+    gatewayApiKeys,
+    providerFailover: env.PROVIDER_FAILOVER === "true",
     defaultProvider: providers[defaultProvider] ? defaultProvider : "kilo",
     defaultModel,
     providers,

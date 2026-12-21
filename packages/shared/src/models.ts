@@ -8,6 +8,11 @@ export interface CachedModel {
   fullId: string;
   created: number;
   ownedBy: string;
+  contextLength?: number | null;
+  maxOutputTokens?: number | null;
+  supportedParameters?: string[];
+  pricing?: Record<string, string | number> | null;
+  isFree?: boolean;
 }
 
 export type ProviderValidationStatus =

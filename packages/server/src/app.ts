@@ -5,11 +5,15 @@ import { createAnthropicRouter } from "./routes/anthropic.js";
 import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
 import { createOpenAIRouter } from "./routes/openai.js";
 import { ModelCache } from "./services/modelCache.js";
+import { validateAllProviders, type ProviderCredentialProbe } from "./services/providerValidator.js";
+import { UsageTracker } from "./services/usageTracker.js";
 
 export interface CreateAppOptions {
   modelCache?: ModelCache;
   startModelCache?: boolean;
   validationResults?: Map<ProviderId, ProviderValidationResult>;
+  usageTracker?: UsageTracker;
+  probe?: ProviderCredentialProbe;
 }
 
 export function createApp(config: GatewayConfig, options?: CreateAppOptions): Express {
@@ -17,6 +21,7 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   app.use(express.json({ limit: "25mb" }));
 
   const validationResults = options?.validationResults;
+  const usageTracker = options?.usageTracker ?? new UsageTracker();
   const modelCache =
     options?.modelCache ?? new ModelCache(config, { validationResults });
   if (options?.startModelCache !== false) {
@@ -24,6 +29,7 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   }
   app.locals.modelCache = modelCache;
   app.locals.validationResults = validationResults;
+  app.locals.usageTracker = usageTracker;
 
   // CORS headers for local clients/browsers
   app.use((_req, res, next) => {
@@ -50,6 +56,7 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
         catalog: ["/models", "/v1/models/catalog", "/v1/catalog"],
         openai: ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models"],
         anthropic: ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"],
+        ops: ["/health", "/usage", "/v1/usage", "/admin/revalidate"],
       },
     });
   });
@@ -78,10 +85,34 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
 
   const auth = createAuthMiddleware(config);
   const modelsRouter = createModelsRouter(config, modelCache);
-  const openaiRouter = createOpenAIRouter(config, validationResults);
-  const anthropicRouter = createAnthropicRouter(config, validationResults);
+  const openaiRouter = createOpenAIRouter(config, validationResults, usageTracker);
+  const anthropicRouter = createAnthropicRouter(config, validationResults, usageTracker);
 
   app.get("/models", auth, createCatalogHandler(modelCache));
+  app.get("/usage", auth, (_req, res) => {
+    res.json(usageTracker.getSnapshot());
+  });
+  app.get("/v1/usage", auth, (_req, res) => {
+    res.json(usageTracker.getSnapshot());
+  });
+
+  app.post("/admin/revalidate", auth, async (_req, res) => {
+    const fresh = await validateAllProviders(config, { probe: options?.probe });
+    if (validationResults) {
+      for (const [id, result] of fresh.entries()) {
+        validationResults.set(id, result);
+      }
+      modelCache.setValidationResults(validationResults);
+    } else {
+      modelCache.setValidationResults(fresh);
+    }
+    await modelCache.refreshAll();
+    res.json({
+      status: "revalidated",
+      providers: Array.from(fresh.values()),
+    });
+  });
+
   app.use("/v1", auth, modelsRouter, openaiRouter, anthropicRouter);
   app.use("/openai/v1", auth, modelsRouter, openaiRouter);
   app.use("/anthropic/v1", auth, modelsRouter, anthropicRouter);
