@@ -1,5 +1,5 @@
 import express, { type Express } from "express";
-import type { GatewayConfig } from "@gateway/shared";
+import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
 import { createAuthMiddleware } from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
 import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
@@ -9,17 +9,21 @@ import { ModelCache } from "./services/modelCache.js";
 export interface CreateAppOptions {
   modelCache?: ModelCache;
   startModelCache?: boolean;
+  validationResults?: Map<ProviderId, ProviderValidationResult>;
 }
 
 export function createApp(config: GatewayConfig, options?: CreateAppOptions): Express {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  const modelCache = options?.modelCache ?? new ModelCache(config);
+  const validationResults = options?.validationResults;
+  const modelCache =
+    options?.modelCache ?? new ModelCache(config, { validationResults });
   if (options?.startModelCache !== false) {
     modelCache.start();
   }
   app.locals.modelCache = modelCache;
+  app.locals.validationResults = validationResults;
 
   // CORS headers for local clients/browsers
   app.use((_req, res, next) => {
@@ -51,19 +55,31 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   });
 
   app.get("/health", (_req, res) => {
-    const providers = Object.values(config.providers).map((p) => ({
-      id: p.id,
-      type: p.type,
-      baseURL: p.baseURL,
-      configured: Boolean(p.apiKey || p.anonymousFallback),
-    }));
+    const providers = Object.values(config.providers).map((p) => {
+      const validation = validationResults?.get(p.id);
+      return {
+        id: p.id,
+        type: p.type,
+        baseURL: p.baseURL,
+        configured: Boolean(p.apiKey || p.anonymousFallback),
+        ...(validation
+          ? {
+              active: validation.active,
+              status: validation.status,
+              authMode: validation.authMode,
+              reason: validation.reason,
+              checkedAt: validation.checkedAt,
+            }
+          : {}),
+      };
+    });
     res.json({ status: "ok", defaultProvider: config.defaultProvider, providers });
   });
 
   const auth = createAuthMiddleware(config);
   const modelsRouter = createModelsRouter(config, modelCache);
-  const openaiRouter = createOpenAIRouter(config);
-  const anthropicRouter = createAnthropicRouter(config);
+  const openaiRouter = createOpenAIRouter(config, validationResults);
+  const anthropicRouter = createAnthropicRouter(config, validationResults);
 
   app.get("/models", auth, createCatalogHandler(modelCache));
   app.use("/v1", auth, modelsRouter, openaiRouter, anthropicRouter);

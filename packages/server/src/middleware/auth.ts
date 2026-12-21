@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
-import type { GatewayConfig } from "@gateway/shared";
+import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
 
 export function isAnthropicRequest(req: Request): boolean {
   return (
@@ -70,4 +70,27 @@ export function createAuthMiddleware(config: GatewayConfig) {
 
     next();
   };
+}
+
+export function ensureProviderActive(
+  req: Request,
+  res: Response,
+  providerId: ProviderId,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): boolean {
+  if (!validationResults) return true;
+  const result = validationResults.get(providerId);
+  if (!result || result.active) return true;
+
+  const status = result.status === "unauthenticated" ? 401 : 503;
+  sendUpstreamError(
+    req,
+    res,
+    {
+      status,
+      message: `Provider '${providerId}' is disabled for this server run (${result.status}: ${result.reason})`,
+    },
+    status
+  );
+  return false;
 }

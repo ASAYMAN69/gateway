@@ -29,17 +29,46 @@ export interface GatewayConfig {
   providers: Record<ProviderId, ProviderConfig>;
 }
 
+function resolveProviderBaseURL(
+  rawUrl: string | undefined,
+  apiKey: string,
+  defaultUrl: string,
+  useDefaultWhenUnset = false
+): string {
+  if (rawUrl !== undefined) {
+    return rawUrl.trim().replace(/\/+$/, "");
+  }
+  if (apiKey || useDefaultWhenUnset) {
+    return defaultUrl.replace(/\/+$/, "");
+  }
+  return "";
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const defaultProvider = (env.DEFAULT_PROVIDER || "kilo") as ProviderId;
   const defaultModel = env.DEFAULT_MODEL || "kilo-auto/free";
+
+  const kiloKey = env.KILO_API_KEY?.trim() || "";
+  const openrouterKey = env.OPENROUTER_API_KEY?.trim() || "";
+  const openaiKey = env.OPENAI_API_KEY?.trim() || "";
+  const anthropicKey = env.ANTHROPIC_API_KEY?.trim() || "";
+  const deepseekKey = env.DEEPSEEK_API_KEY?.trim() || "";
+  const groqKey = env.GROQ_API_KEY?.trim() || "";
+  const mistralKey = env.MISTRAL_API_KEY?.trim() || "";
+  const geminiKey = env.GEMINI_API_KEY?.trim() || "";
 
   const providers: Record<ProviderId, ProviderConfig> = {
     kilo: {
       id: "kilo",
       name: "Kilo AI (OpenRouter)",
       type: "openai-compatible",
-      baseURL: (env.KILO_BASE_URL || "https://api.kilo.ai/api/openrouter").replace(/\/+$/, ""),
-      apiKey: env.KILO_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.KILO_BASE_URL,
+        kiloKey,
+        "https://api.kilo.ai/api/openrouter",
+        defaultProvider === "kilo"
+      ),
+      apiKey: kiloKey,
       defaultHeaders: {
         "HTTP-Referer": "https://kilo.ai/",
         "X-Title": "Kilo Code",
@@ -51,8 +80,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       id: "openrouter",
       name: "OpenRouter",
       type: "openai-compatible",
-      baseURL: (env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1").replace(/\/+$/, ""),
-      apiKey: env.OPENROUTER_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.OPENROUTER_BASE_URL,
+        openrouterKey,
+        "https://openrouter.ai/api/v1",
+        defaultProvider === "openrouter"
+      ),
+      apiKey: openrouterKey,
       defaultHeaders: {
         "HTTP-Referer": "https://localhost/",
         "X-Title": "Unified LLM Gateway",
@@ -62,45 +96,73 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       id: "openai",
       name: "OpenAI",
       type: "openai-compatible",
-      baseURL: (env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, ""),
-      apiKey: env.OPENAI_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.OPENAI_BASE_URL,
+        openaiKey,
+        "https://api.openai.com/v1",
+        defaultProvider === "openai"
+      ),
+      apiKey: openaiKey,
     },
     anthropic: {
       id: "anthropic",
       name: "Anthropic",
       type: "anthropic",
-      baseURL: (env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, ""),
-      apiKey: env.ANTHROPIC_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.ANTHROPIC_BASE_URL,
+        anthropicKey,
+        "https://api.anthropic.com",
+        defaultProvider === "anthropic"
+      ),
+      apiKey: anthropicKey,
     },
     deepseek: {
       id: "deepseek",
       name: "DeepSeek",
       type: "openai-compatible",
-      baseURL: (env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1").replace(/\/+$/, ""),
-      apiKey: env.DEEPSEEK_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.DEEPSEEK_BASE_URL,
+        deepseekKey,
+        "https://api.deepseek.com/v1",
+        defaultProvider === "deepseek"
+      ),
+      apiKey: deepseekKey,
     },
     groq: {
       id: "groq",
       name: "Groq",
       type: "openai-compatible",
-      baseURL: (env.GROQ_BASE_URL || "https://api.groq.com/openai/v1").replace(/\/+$/, ""),
-      apiKey: env.GROQ_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.GROQ_BASE_URL,
+        groqKey,
+        "https://api.groq.com/openai/v1",
+        defaultProvider === "groq"
+      ),
+      apiKey: groqKey,
     },
     mistral: {
       id: "mistral",
       name: "Mistral",
       type: "openai-compatible",
-      baseURL: (env.MISTRAL_BASE_URL || "https://api.mistral.ai/v1").replace(/\/+$/, ""),
-      apiKey: env.MISTRAL_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.MISTRAL_BASE_URL,
+        mistralKey,
+        "https://api.mistral.ai/v1",
+        defaultProvider === "mistral"
+      ),
+      apiKey: mistralKey,
     },
     gemini: {
       id: "gemini",
       name: "Google Gemini (OpenAI Compatible)",
       type: "openai-compatible",
-      baseURL: (
-        env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta/openai"
-      ).replace(/\/+$/, ""),
-      apiKey: env.GEMINI_API_KEY || "",
+      baseURL: resolveProviderBaseURL(
+        env.GEMINI_BASE_URL,
+        geminiKey,
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        defaultProvider === "gemini"
+      ),
+      apiKey: geminiKey,
     },
   };
 

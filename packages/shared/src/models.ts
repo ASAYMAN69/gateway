@@ -10,10 +10,28 @@ export interface CachedModel {
   ownedBy: string;
 }
 
+export type ProviderValidationStatus =
+  | "active"
+  | "skipped"
+  | "unavailable"
+  | "unauthenticated";
+
+export interface ProviderValidationResult {
+  id: ProviderId;
+  name: string;
+  active: boolean;
+  status: ProviderValidationStatus;
+  authMode: "apiKey" | "anonymous" | "none";
+  baseURL: string;
+  reason: string;
+  checkedAt: string;
+}
+
 export interface ProviderCatalogStatus {
   id: ProviderId;
   name: string;
   enabled: boolean;
+  validationStatus?: ProviderValidationStatus;
   count: number;
   subProviders: string[];
   lastUpdatedAt: string | null;

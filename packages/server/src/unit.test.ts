@@ -15,6 +15,7 @@ import {
 } from "@gateway/shared";
 import { createApp } from "./app.js";
 import { DEFAULT_MODEL_REFRESH_INTERVAL_MS, ModelCache } from "./services/modelCache.js";
+import { validateAllProviders } from "./services/providerValidator.js";
 
 describe("gateway config and routing", () => {
   it("resolves default provider and prefix overrides", () => {
@@ -325,6 +326,144 @@ describe("HTTP endpoints (offline)", () => {
 
       // Confirm requests served purely from memory
       assert.equal(fetchCount, initialFetches);
+    } finally {
+      cache.stop();
+      server.close();
+    }
+  });
+
+  it("validates providers at startup, skips invalid endpoints, and shuts unauthed providers", async () => {
+    const cfg = loadConfig({
+      DEFAULT_PROVIDER: "kilo",
+      KILO_BASE_URL: "https://kilo.example.test/api/openrouter",
+      KILO_API_KEY: "bad-token",
+      KILO_ANONYMOUS_FALLBACK: "true",
+      ANTHROPIC_BASE_URL: "not-a-valid-url",
+      OPENAI_BASE_URL: "https://openai.example.test/v1",
+      OPENAI_API_KEY: "bad-openai-key",
+      GROQ_BASE_URL: "https://groq.example.test/openai/v1",
+      // No GROQ_API_KEY -> tests "anonymous" and gets rejected
+      DEEPSEEK_BASE_URL: "https://down.example.test/v1",
+      DEEPSEEK_API_KEY: "sk-ds",
+    });
+
+    const probedCalls: Array<{ id: string; credential: string }> = [];
+    const results = await validateAllProviders(cfg, {
+      probe: async (provider, credential) => {
+        probedCalls.push({ id: provider.id, credential });
+        if (provider.id === "kilo") {
+          return credential === "anonymous"
+            ? { reachable: true, authenticated: true, reason: "Authenticated anonymously" }
+            : { reachable: true, authenticated: false, reason: "Invalid token" };
+        }
+        if (provider.id === "deepseek") {
+          return { reachable: false, authenticated: false, reason: "Connection refused" };
+        }
+        return { reachable: true, authenticated: false, reason: "HTTP 401" };
+      },
+    });
+
+    // Invalid URL skipped without probing
+    assert.equal(results.get("anthropic")?.status, "skipped");
+    assert.equal(results.get("anthropic")?.active, false);
+    assert.equal(
+      probedCalls.some((c) => c.id === "anthropic"),
+      false
+    );
+
+    // Unset endpoint skipped without probing
+    assert.equal(results.get("mistral")?.status, "skipped");
+    assert.equal(results.get("mistral")?.active, false);
+
+    // Kilo fell back to anonymous and became active
+    assert.equal(results.get("kilo")?.status, "active");
+    assert.equal(results.get("kilo")?.active, true);
+    assert.equal(results.get("kilo")?.authMode, "anonymous");
+
+    // OpenAI bad key & Groq missing/anonymous rejected -> unauthenticated
+    assert.equal(results.get("openai")?.status, "unauthenticated");
+    assert.equal(results.get("openai")?.active, false);
+    assert.equal(results.get("groq")?.status, "unauthenticated");
+    assert.equal(results.get("groq")?.active, false);
+    assert.equal(
+      probedCalls.some((c) => c.id === "groq" && c.credential === "anonymous"),
+      true
+    );
+
+    // DeepSeek unreachable -> unavailable
+    assert.equal(results.get("deepseek")?.status, "unavailable");
+    assert.equal(results.get("deepseek")?.active, false);
+
+    // ModelCache only refreshes active providers (kilo only)
+    const polledIds: string[] = [];
+    const cache = new ModelCache(cfg, {
+      validationResults: results,
+      fetcher: async (provider) => {
+        polledIds.push(provider.id);
+        return [
+          {
+            provider: provider.id,
+            subProvider: null,
+            id: "kilo-auto/free",
+            name: "Auto Free",
+            fullId: "kilo/kilo-auto/free",
+            created: 0,
+            ownedBy: "kilo",
+          },
+        ];
+      },
+    });
+    await cache.refreshAll();
+    assert.deepEqual(polledIds, ["kilo"]);
+
+    const app = createApp(cfg, {
+      modelCache: cache,
+      startModelCache: false,
+      validationResults: results,
+    });
+    const server = await new Promise<import("node:http").Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      const url = `http://127.0.0.1:${addr.port}`;
+
+      // /health exposes validation states
+      const healthRes = await fetch(`${url}/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as {
+        providers: Array<{ id: string; active: boolean; status: string }>;
+      };
+      assert.equal(health.providers.find((p) => p.id === "kilo")?.active, true);
+      assert.equal(health.providers.find((p) => p.id === "openai")?.status, "unauthenticated");
+
+      // Requests to shut-down provider fail immediately without upstream call
+      const blockedOpenAI = await fetch(`${url}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "openai/gpt-4o",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(blockedOpenAI.status, 401);
+
+      const blockedSkipped = await fetch(`${url}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "anthropic-version": "2023-06-01",
+          "x-provider": "anthropic",
+        },
+        body: JSON.stringify({
+          model: "claude-sonnet-4",
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      assert.equal(blockedSkipped.status, 503);
     } finally {
       cache.stop();
       server.close();

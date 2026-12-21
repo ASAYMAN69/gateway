@@ -37,6 +37,13 @@ Requests route to `DEFAULT_PROVIDER` (`kilo` by default) unless:
 - An `x-provider: <provider>` header is sent (`kilo`, `openrouter`, `openai`, `anthropic`, `deepseek`, `groq`, `mistral`, `gemini`), or
 - The `model` includes a configured provider prefix such as `openrouter/anthropic/claude-3.5-sonnet` or `openai/gpt-4o`.
 
+## Startup Credential Validation
+
+On startup/restart, the server validates all providers configured in `.env`:
+1. **Endpoint check**: Missing or invalid `*_BASE_URL` values are marked `skipped`.
+2. **Availability & Auth check**: Reachable endpoints are tested with their configured `*_API_KEY` (or `"anonymous"` when omitted/falling back).
+3. **Runtime isolation**: Providers that are unreachable or fail authentication stay disabled for the remainder of the server run—they are excluded from the 30s `ModelCache` polling loop and rejected on inference routes (`GET /health` reports each provider's validation status).
+
 ## Usage
 
 ```bash
