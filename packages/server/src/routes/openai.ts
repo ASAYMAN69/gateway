@@ -8,8 +8,10 @@ import {
   streamAnthropicToOpenAISSE,
   withOpenAIProvider,
   type GatewayConfig,
+  type ProviderId,
+  type ProviderValidationResult,
 } from "@gateway/shared";
-import { sendUpstreamError } from "../middleware/auth.js";
+import { ensureProviderActive, sendUpstreamError } from "../middleware/auth.js";
 
 function initSSE(res: Response): void {
   res.status(200);
@@ -19,7 +21,10 @@ function initSSE(res: Response): void {
   res.flushHeaders();
 }
 
-export function createOpenAIRouter(config: GatewayConfig): Router {
+export function createOpenAIRouter(
+  config: GatewayConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): Router {
   const router = Router();
 
   router.post("/chat/completions", async (req: Request, res: Response) => {
@@ -27,6 +32,7 @@ export function createOpenAIRouter(config: GatewayConfig): Router {
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
     const { provider, model } = resolveTarget(config, body?.model, headerProvider);
+    if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
 
     try {
       if (provider.type === "anthropic") {
@@ -88,6 +94,7 @@ export function createOpenAIRouter(config: GatewayConfig): Router {
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
     const { provider, model } = resolveTarget(config, body?.model, headerProvider);
+    if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
     const promptText = Array.isArray(body.prompt)
       ? body.prompt.join("\n")
       : String(body.prompt ?? "");
@@ -201,6 +208,7 @@ export function createOpenAIRouter(config: GatewayConfig): Router {
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
     const { provider, model } = resolveTarget(config, body?.model, headerProvider);
+    if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
 
     try {
       if (provider.type !== "openai-compatible") {

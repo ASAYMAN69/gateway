@@ -4,12 +4,22 @@ import dotenv from "dotenv";
 import { loadConfig } from "@gateway/shared";
 import { createApp } from "./app.js";
 import type { ModelCache } from "./services/modelCache.js";
+import { validateAllProviders } from "./services/providerValidator.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
 
 const config = loadConfig(process.env);
-const app = createApp(config);
+
+console.log("[gateway] validating configured providers...");
+const validationResults = await validateAllProviders(config);
+for (const result of validationResults.values()) {
+  console.log(
+    `[gateway] provider=${result.id} status=${result.status} active=${result.active} authMode=${result.authMode} (${result.reason})`
+  );
+}
+
+const app = createApp(config, { validationResults });
 
 const server = app.listen(config.port, config.host, () => {
   console.log(

@@ -8,8 +8,10 @@ import {
   streamOpenAIToAnthropicSSE,
   withOpenAIProvider,
   type GatewayConfig,
+  type ProviderId,
+  type ProviderValidationResult,
 } from "@gateway/shared";
-import { sendUpstreamError } from "../middleware/auth.js";
+import { ensureProviderActive, sendUpstreamError } from "../middleware/auth.js";
 
 function initSSE(res: Response): void {
   res.status(200);
@@ -19,7 +21,10 @@ function initSSE(res: Response): void {
   res.flushHeaders();
 }
 
-export function createAnthropicRouter(config: GatewayConfig): Router {
+export function createAnthropicRouter(
+  config: GatewayConfig,
+  validationResults?: Map<ProviderId, ProviderValidationResult>
+): Router {
   const router = Router();
 
   router.post("/messages", async (req: Request, res: Response) => {
@@ -27,6 +32,7 @@ export function createAnthropicRouter(config: GatewayConfig): Router {
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
     const { provider, model } = resolveTarget(config, body?.model, headerProvider);
+    if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
 
     try {
       if (provider.type === "anthropic") {
@@ -81,7 +87,8 @@ export function createAnthropicRouter(config: GatewayConfig): Router {
     const { provider, model } = resolveTarget(config, body?.model, headerProvider);
 
     try {
-      if (provider.type === "anthropic" && provider.apiKey) {
+      const providerActive = validationResults?.get(provider.id)?.active ?? true;
+      if (provider.type === "anthropic" && provider.apiKey && providerActive) {
         const client = createAnthropicClient(provider);
         const count = await client.messages.countTokens({ ...body, model });
         res.json(count);

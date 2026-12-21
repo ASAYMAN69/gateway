@@ -7,6 +7,7 @@ import {
   type ProviderCatalogStatus,
   type ProviderConfig,
   type ProviderId,
+  type ProviderValidationResult,
   type UnifiedModelsCatalog,
 } from "@gateway/shared";
 
@@ -75,6 +76,7 @@ export class ModelCache {
   private readonly config: GatewayConfig;
   private readonly intervalMs: number;
   private readonly fetcher: ProviderModelsFetcher;
+  private readonly validationResults?: Map<ProviderId, ProviderValidationResult>;
   private readonly entries = new Map<ProviderId, ProviderCacheEntry>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
@@ -86,11 +88,13 @@ export class ModelCache {
     options?: {
       refreshIntervalMs?: number;
       fetcher?: ProviderModelsFetcher;
+      validationResults?: Map<ProviderId, ProviderValidationResult>;
     }
   ) {
     this.config = config;
     this.intervalMs = options?.refreshIntervalMs ?? DEFAULT_MODEL_REFRESH_INTERVAL_MS;
     this.fetcher = options?.fetcher ?? defaultFetchProviderModels;
+    this.validationResults = options?.validationResults;
 
     for (const provider of Object.values(config.providers)) {
       this.entries.set(provider.id, {
@@ -122,13 +126,22 @@ export class ModelCache {
     await this.refreshAll();
   }
 
+  private isProviderActive(provider: ProviderConfig): boolean {
+    if (this.validationResults) {
+      return Boolean(this.validationResults.get(provider.id)?.active);
+    }
+    return isProviderEnabled(provider);
+  }
+
   async refreshAll(): Promise<void> {
     if (this.inFlight) {
       return this.inFlight;
     }
 
     this.inFlight = (async () => {
-      const enabledProviders = Object.values(this.config.providers).filter(isProviderEnabled);
+      const enabledProviders = Object.values(this.config.providers).filter((p) =>
+        this.isProviderActive(p)
+      );
 
       await Promise.allSettled(
         enabledProviders.map(async (provider) => {
@@ -189,10 +202,12 @@ export class ModelCache {
         new Set(models.map((m) => m.subProvider).filter((s): s is string => Boolean(s)))
       ).sort();
 
+      const validation = this.validationResults?.get(provider.id);
       providers.push({
         id: provider.id,
         name: provider.name,
-        enabled: isProviderEnabled(provider),
+        enabled: this.isProviderActive(provider),
+        ...(validation ? { validationStatus: validation.status } : {}),
         count: models.length,
         subProviders,
         lastUpdatedAt: entry?.lastUpdatedAt ?? null,
