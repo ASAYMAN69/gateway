@@ -79,6 +79,37 @@ describe("gateway config and routing", () => {
     assert.equal(fbHeader.provider.id, "freebuff");
     assert.equal(fbHeader.model, "deepseek/deepseek-v4-flash");
   });
+
+  it("includes OpenCode CLI OpenAI/Anthropic-compatible catalog and excludes copilot, cloudflare, and nvidia", () => {
+    const cfg = loadConfig({
+      CEREBRAS_API_KEY: "cb-test",
+      FIREWORKS_API_KEY: "fw-test",
+      RAYLINE_API_KEY: "rl-test",
+      RAYLINE_BASE_URL: "https://api.rayline.ai/v1",
+      ZHIPU_API_KEY: "zp-test",
+    });
+
+    assert.ok(Object.keys(cfg.providers).length >= 300);
+    assert.equal("github-copilot" in cfg.providers, false);
+    assert.equal("cloudflare-workers-ai" in cfg.providers, false);
+    assert.equal("cloudflare-ai-gateway" in cfg.providers, false);
+    assert.equal("nvidia" in cfg.providers, false);
+
+    assert.equal(cfg.providers.cerebras.baseURL, "https://api.cerebras.ai/v1");
+    assert.equal(cfg.providers.cerebras.type, "openai-compatible");
+    assert.equal(cfg.providers["fireworks-ai"].baseURL, "https://api.fireworks.ai/inference/v1");
+    assert.equal(cfg.providers["zai-coding-plan"].baseURL, "https://api.z.ai/api/coding/paas/v4");
+    assert.equal(cfg.providers.rayline.type, "anthropic");
+    assert.equal(cfg.providers.rayline.baseURL, "https://api.rayline.ai");
+
+    const cbTarget = resolveTarget(cfg, "cerebras/llama-3.3-70b");
+    assert.equal(cbTarget.provider.id, "cerebras");
+    assert.equal(cbTarget.model, "llama-3.3-70b");
+
+    const rlTarget = resolveTarget(cfg, "rayline/claude-sonnet-4");
+    assert.equal(rlTarget.provider.id, "rayline");
+    assert.equal(rlTarget.model, "claude-sonnet-4");
+  });
 });
 
 describe("protocol translators", () => {

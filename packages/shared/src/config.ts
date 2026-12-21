@@ -1,6 +1,8 @@
+import { OPENCODE_CATALOG_PROVIDERS } from "./opencodeProviders.js";
+
 export type ProviderType = "openai-compatible" | "anthropic";
 
-export type ProviderId =
+export type CoreProviderId =
   | "kilo"
   | "openrouter"
   | "openai"
@@ -15,6 +17,8 @@ export type ProviderId =
   | "zoocode"
   | "hf"
   | "freebuff";
+
+export type ProviderId = CoreProviderId | (string & {});
 
 export interface ProviderConfig {
   id: ProviderId;
@@ -207,9 +211,35 @@ function firstEnvValue(env: NodeJS.ProcessEnv, keys: string[]): string | undefin
   return undefined;
 }
 
-function normalizeBaseUrl(raw: string, providerId: ProviderId): string {
+function toEnvPrefix(id: string): string {
+  return id.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+}
+
+function getAllProviderSpecs(): ProviderSpec[] {
+  const catalogSpecs: ProviderSpec[] = OPENCODE_CATALOG_PROVIDERS.map((entry) => {
+    const prefix = toEnvPrefix(entry.id);
+    const defaultKeyVar = `${prefix}_API_KEY`;
+    const keyEnvKeys = entry.keyEnvKeys.includes(defaultKeyVar)
+      ? entry.keyEnvKeys
+      : [...entry.keyEnvKeys, defaultKeyVar];
+    return {
+      id: entry.id,
+      name: entry.name,
+      type: entry.type,
+      urlEnvKeys: [`${prefix}_BASE_URL`, `${prefix}_API_URL`],
+      keyEnvKeys,
+      defaultUrl: entry.defaultUrl,
+    };
+  });
+  return [...PROVIDER_SPECS, ...catalogSpecs];
+}
+
+function normalizeBaseUrl(raw: string, providerId: ProviderId, type: ProviderType): string {
   let clean = raw.trim().replace(/\/+$/, "");
   clean = clean.replace(/\/chat\/completions$/, "");
+  if (type === "anthropic") {
+    clean = clean.replace(/\/v1\/messages$/, "").replace(/\/v1$/, "");
+  }
   if (providerId === "agentrouter" && clean && !clean.endsWith("/v1")) {
     try {
       const parsed = new URL(clean);
@@ -228,10 +258,11 @@ function resolveProviderBaseURL(
   apiKey: string,
   defaultUrl: string,
   providerId: ProviderId,
+  type: ProviderType,
   useDefaultWhenUnset = false
 ): string {
   if (rawUrl !== undefined) {
-    return normalizeBaseUrl(rawUrl, providerId);
+    return normalizeBaseUrl(rawUrl, providerId, type);
   }
   if (apiKey || useDefaultWhenUnset) {
     return defaultUrl.replace(/\/+$/, "");
@@ -244,7 +275,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   const defaultModel = env.DEFAULT_MODEL?.trim() || "kilo-auto/free";
 
   const providers = {} as Record<ProviderId, ProviderConfig>;
-  for (const spec of PROVIDER_SPECS) {
+  for (const spec of getAllProviderSpecs()) {
     const rawKey = firstEnvValue(env, spec.keyEnvKeys)?.trim() || "";
     const rawUrl = firstEnvValue(env, spec.urlEnvKeys);
     providers[spec.id] = {
@@ -256,6 +287,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
         rawKey,
         spec.defaultUrl,
         spec.id,
+        spec.type,
         defaultProvider === spec.id
       ),
       apiKey: rawKey,
