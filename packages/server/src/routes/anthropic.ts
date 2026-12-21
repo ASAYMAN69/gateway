@@ -14,13 +14,15 @@ import {
 } from "../middleware/auth.js";
 import { handleUnifiedChat } from "../services/chatHandler.js";
 import type { ModelCache } from "../services/modelCache.js";
+import type { ProviderValidationQueue } from "../services/providerValidator.js";
 import type { UsageTracker } from "../services/usageTracker.js";
 
 export function createAnthropicRouter(
   config: GatewayConfig,
   validationResults?: Map<ProviderId, ProviderValidationResult>,
   usageTracker?: UsageTracker,
-  modelCache?: ModelCache
+  modelCache?: ModelCache,
+  validationQueue?: ProviderValidationQueue
 ): Router {
   const router = Router();
 
@@ -29,6 +31,7 @@ export function createAnthropicRouter(
       config,
       defaultFormat: "anthropic",
       validationResults,
+      validationQueue,
       usageTracker,
       modelCache,
     })
@@ -49,6 +52,9 @@ export function createAnthropicRouter(
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
     const { provider, model } = resolveTarget(config, body.model, headerProvider);
+    if (validationQueue?.isPending(provider.id)) {
+      await validationQueue.waitForProvider(provider.id);
+    }
     if (!ensureProviderActive(req, res, provider.id, validationResults)) return;
 
     const { signal, cleanup } = attachDisconnectAbort(res);

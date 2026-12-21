@@ -17,7 +17,7 @@ A lightweight Node.js monorepo providing a unified reverse proxy exposing **Open
 
 ## Endpoints
 
-- `GET /health` — gateway status and provider configuration
+- `GET /health` / `GET /healthz` — unauthenticated liveness & queue status (`running`, `verified`, `stale`, `pending`); returns full `verifiedQueue`, `staleQueue`, and provider details when authenticated
 - `GET /usage` (and `GET /v1/usage`) — per-provider request, error, and token usage totals
 - `POST /admin/revalidate` — re-runs startup provider validation and refreshes the model cache
 - **Unified Model Catalog (30s background memory cache)**:
@@ -41,15 +41,15 @@ Requests route to `DEFAULT_PROVIDER` (`kilo` by default) unless:
 
 ## Authentication & Cross-Protocol Translation
 
-- **Gateway Secret (`.env`)**: `GATEWAY_API_KEY` (or comma-separated `GATEWAY_API_KEYS`) is **required** and fail-closed. Every endpoint (`/`, `/health`, `/models`, `/usage`, `/admin/revalidate`, `/v1/*`, `/openai/v1/*`, `/anthropic/v1/*`) rejects anonymous/unauthenticated requests with `401` and requires `Authorization: Bearer <secret>` or `x-api-key: <secret>`. The server refuses to start if no gateway key is configured in `.env`.
+- **Gateway Secret (`.env`)**: `GATEWAY_API_KEY` (or comma-separated `GATEWAY_API_KEYS`) is **required**, pre-loaded into in-memory buffers at startup (`AuthKeyStore`), and fail-closed. Every endpoint except unauthenticated liveness checks (`GET /health`, `GET /healthz`) rejects missing/invalid keys with `401`. The server refuses to start if no gateway key is configured in `.env`.
 - **Automatic Bidirectional Translation**: Both `/v1/chat/completions` and `/v1/messages` detect whether the incoming request body is OpenAI-style or Anthropic-style, translate it for the target upstream provider (`openai-compatible` or `anthropic`), and reply/stream in the same protocol style the caller sent.
 
 ## Startup Credential Validation
 
-On startup/restart, the server validates all providers configured in `.env`:
-1. **Endpoint check**: Missing or invalid `*_BASE_URL` values are marked `skipped`.
-2. **Availability & Auth check**: Reachable endpoints are tested with their configured `*_API_KEY` (or `"anonymous"` when omitted/falling back).
-3. **Runtime isolation**: Providers that are unreachable or fail authentication stay disabled for the remainder of the server run—they are excluded from the 30s `ModelCache` polling loop and rejected on inference routes (`GET /health` reports each provider's validation status).
+On startup/restart, a sliding-window `ProviderValidationQueue` (bounded by free RAM up to `50` concurrent probes, or `VALIDATION_CONCURRENCY`) validates configured providers in memory:
+1. **Endpoint check**: Missing or invalid `*_BASE_URL` values immediately enter `staleQueue` (`skipped`) without consuming a worker slot.
+2. **Availability & Auth check**: Reachable endpoints are tested with their configured `*_API_KEY` (or `"anonymous"` when omitted/falling back). Completed probes immediately move into `verifiedQueue` or `staleQueue` and release their worker slot for the next pending provider.
+3. **Runtime isolation**: Providers in `staleQueue` stay disabled for the remainder of the server run—excluded from the 30s `ModelCache` polling loop and rejected on inference routes (`GET /health` with auth reports `verifiedQueue` and `staleQueue`).
 
 ## Usage
 
