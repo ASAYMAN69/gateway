@@ -99,7 +99,13 @@ export function createModelsRouter(config: GatewayConfig, modelCache: ModelCache
   // Match /models/<id> including slashes like /models/kilo-auto/free
   router.get(/^\/models\/(.+)$/, async (req: Request, res: Response) => {
     const rawId = req.params[0];
-    const modelId = decodeURIComponent(rawId);
+    let modelId: string;
+    try {
+      modelId = decodeURIComponent(rawId);
+    } catch {
+      sendUpstreamError(req, res, { status: 400, message: "Malformed model identifier" }, 400);
+      return;
+    }
     const headerProvider =
       typeof req.headers["x-provider"] === "string" ? req.headers["x-provider"] : undefined;
 

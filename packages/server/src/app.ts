@@ -1,6 +1,6 @@
 import express, { type Express } from "express";
 import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gateway/shared";
-import { createAuthMiddleware } from "./middleware/auth.js";
+import { createAuthMiddleware, isGatewayAuthorized } from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
 import { createCatalogHandler, createModelsRouter } from "./routes/models.js";
 import { createOpenAIRouter } from "./routes/openai.js";
@@ -20,10 +20,15 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  const validationResults = options?.validationResults;
+  // Shared mutable map so /admin/revalidate updates propagate to all routers and ModelCache
+  const validationResults =
+    options?.validationResults ?? new Map<ProviderId, ProviderValidationResult>();
   const usageTracker = options?.usageTracker ?? new UsageTracker();
   const modelCache =
-    options?.modelCache ?? new ModelCache(config, { validationResults });
+    options?.modelCache ??
+    new ModelCache(config, {
+      validationResults: options?.validationResults ? validationResults : undefined,
+    });
   if (options?.startModelCache !== false) {
     modelCache.start();
   }
@@ -31,20 +36,21 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
   app.locals.validationResults = validationResults;
   app.locals.usageTracker = usageTracker;
 
-  // CORS headers for local clients/browsers
-  app.use((_req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader(
-      "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, x-provider"
-    );
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    next();
-  });
+  if (config.corsOrigin) {
+    app.use((_req, res, next) => {
+      res.setHeader("Access-Control-Allow-Origin", config.corsOrigin);
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta, x-provider"
+      );
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      next();
+    });
 
-  app.options("/{*splat}", (_req, res) => {
-    res.sendStatus(204);
-  });
+    app.options("/{*splat}", (_req, res) => {
+      res.sendStatus(204);
+    });
+  }
 
   app.get("/", (_req, res) => {
     res.json({
@@ -61,9 +67,14 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   });
 
-  app.get("/health", (_req, res) => {
+  app.get("/health", (req, res) => {
+    if (!isGatewayAuthorized(req, config)) {
+      res.json({ status: "ok" });
+      return;
+    }
+
     const providers = Object.values(config.providers).map((p) => {
-      const validation = validationResults?.get(p.id);
+      const validation = validationResults.get(p.id);
       return {
         id: p.id,
         type: p.type,
@@ -85,8 +96,13 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
 
   const auth = createAuthMiddleware(config);
   const modelsRouter = createModelsRouter(config, modelCache);
-  const openaiRouter = createOpenAIRouter(config, validationResults, usageTracker);
-  const anthropicRouter = createAnthropicRouter(config, validationResults, usageTracker);
+  const openaiRouter = createOpenAIRouter(config, validationResults, usageTracker, modelCache);
+  const anthropicRouter = createAnthropicRouter(
+    config,
+    validationResults,
+    usageTracker,
+    modelCache
+  );
 
   app.get("/models", auth, createCatalogHandler(modelCache));
   app.get("/usage", auth, (_req, res) => {
@@ -98,15 +114,12 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
 
   app.post("/admin/revalidate", auth, async (_req, res) => {
     const fresh = await validateAllProviders(config, { probe: options?.probe });
-    if (validationResults) {
-      for (const [id, result] of fresh.entries()) {
-        validationResults.set(id, result);
-      }
-      modelCache.setValidationResults(validationResults);
-    } else {
-      modelCache.setValidationResults(fresh);
+    validationResults.clear();
+    for (const [id, result] of fresh.entries()) {
+      validationResults.set(id, result);
     }
-    await modelCache.refreshAll();
+    modelCache.setValidationResults(validationResults);
+    await modelCache.refreshAll({ force: true });
     res.json({
       status: "revalidated",
       providers: Array.from(fresh.values()),

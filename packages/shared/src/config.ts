@@ -23,6 +23,7 @@ export interface ProviderConfig {
 export interface GatewayConfig {
   port: number;
   host: string;
+  corsOrigin: string;
   gatewayApiKey: string;
   gatewayApiKeys: string[];
   providerFailover: boolean;
@@ -47,8 +48,8 @@ function resolveProviderBaseURL(
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
-  const defaultProvider = (env.DEFAULT_PROVIDER || "kilo") as ProviderId;
-  const defaultModel = env.DEFAULT_MODEL || "kilo-auto/free";
+  const defaultProvider = (env.DEFAULT_PROVIDER || "kilo").trim().toLowerCase() as ProviderId;
+  const defaultModel = env.DEFAULT_MODEL?.trim() || "kilo-auto/free";
 
   const kiloKey = env.KILO_API_KEY?.trim() || "";
   const openrouterKey = env.OPENROUTER_API_KEY?.trim() || "";
@@ -180,6 +181,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   return {
     port: Number(env.PORT || 8787),
     host: env.HOST || "127.0.0.1",
+    corsOrigin: env.CORS_ORIGIN?.trim() || "",
     gatewayApiKey: singleKey,
     gatewayApiKeys,
     providerFailover: env.PROVIDER_FAILOVER === "true",

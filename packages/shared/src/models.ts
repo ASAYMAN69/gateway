@@ -51,7 +51,13 @@ export interface UnifiedModelsCatalog {
   models: CachedModel[];
 }
 
-const GENERIC_OWNED_BY = new Set(["system", "library", "organization-owner", "user"]);
+const GENERIC_OWNED_BY = new Set([
+  "system",
+  "library",
+  "organization-owner",
+  "user",
+  "openai-internal",
+]);
 
 /**
  * Derive a sub-provider name when a gateway/aggregator exposes models from
@@ -66,7 +72,8 @@ export function extractSubProvider(
   const slashIdx = modelId.indexOf("/");
   if (slashIdx > 0) {
     const prefix = modelId.slice(0, slashIdx).trim().toLowerCase();
-    if (prefix && prefix !== providerId) {
+    const isGeminiModelsNamespace = providerId === "gemini" && prefix === "models";
+    if (prefix && prefix !== providerId && !isGeminiModelsNamespace) {
       return prefix;
     }
   }
