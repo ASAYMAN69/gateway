@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { describe, it } from "node:test";
 import type OpenAI from "openai";
 import {
@@ -264,8 +265,16 @@ describe("HTTP endpoints (offline)", () => {
       assert.ok(addr && typeof addr !== "string");
       const url = `http://127.0.0.1:${addr.port}`;
 
-      const health = await fetch(`${url}/health`);
-      assert.equal(health.status, 200);
+      const rootUnauth = await fetch(`${url}/`);
+      assert.equal(rootUnauth.status, 401);
+
+      const healthUnauth = await fetch(`${url}/health`);
+      assert.equal(healthUnauth.status, 401);
+
+      const healthAuthed = await fetch(`${url}/health`, {
+        headers: { Authorization: "Bearer secret-123" },
+      });
+      assert.equal(healthAuthed.status, 200);
 
       const unauth = await fetch(`${url}/v1/messages/count_tokens`, {
         method: "POST",
@@ -645,14 +654,14 @@ describe("HTTP endpoints (offline)", () => {
       const catalogAfter = await cache.getCatalog();
       assert.equal(catalogAfter.total, 2);
 
-      // Unauthenticated /health hides provider internals when gateway keys are set; lowercase bearer works
+      // Unauthenticated /health is blocked (401) when gateway keys are set; lowercase bearer works
       const unauthHealth = await fetch(`${url}/health`);
-      const unauthHealthJson = (await unauthHealth.json()) as { providers?: unknown };
-      assert.equal(unauthHealthJson.providers, undefined);
+      assert.equal(unauthHealth.status, 401);
 
       const authedHealth = await fetch(`${url}/health`, {
         headers: { Authorization: "bearer key-alpha" },
       });
+      assert.equal(authedHealth.status, 200);
       const authedHealthJson = (await authedHealth.json()) as { providers?: unknown[] };
       assert.ok(Array.isArray(authedHealthJson.providers));
 
@@ -803,5 +812,251 @@ describe("HTTP endpoints (offline)", () => {
           : { reachable: true, authenticated: false, reason: "401" },
     });
     assert.equal(cfg.providers.kilo.apiKey, "orig-secret");
+  });
+
+  it("translates Anthropic-style requests on OpenAI endpoints and OpenAI-style requests on Anthropic endpoints", async () => {
+    const receivedUpstream: Array<{ path: string; body: Record<string, unknown> }> = [];
+
+    const mockUpstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+      receivedUpstream.push({ path: req.url || "", body });
+
+      if (req.url === "/openai/chat/completions") {
+        if (body.stream) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              id: "chatcmpl_mock",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "mock-model",
+              choices: [{ index: 0, delta: { role: "assistant", content: "Hello Anthropic!" }, finish_reason: null }],
+            })}\n\n`
+          );
+          res.write(
+            `data: ${JSON.stringify({
+              id: "chatcmpl_mock",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: "mock-model",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+            })}\n\n`
+          );
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl_mock",
+            object: "chat.completion",
+            created: 1,
+            model: "mock-model",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "Anthropic reply from OpenAI upstream" },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9 },
+          })
+        );
+        return;
+      }
+
+      if (req.url === "/anthropic/v1/messages") {
+        if (body.stream) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(
+            `event: message_start\ndata: ${JSON.stringify({
+              type: "message_start",
+              message: {
+                id: "msg_mock",
+                type: "message",
+                role: "assistant",
+                model: "claude-mock",
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: 6, output_tokens: 0 },
+              },
+            })}\n\n`
+          );
+          res.write(
+            `event: content_block_start\ndata: ${JSON.stringify({
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "text", text: "" },
+            })}\n\n`
+          );
+          res.write(
+            `event: content_block_delta\ndata: ${JSON.stringify({
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "Hello OpenAI!" },
+            })}\n\n`
+          );
+          res.write(
+            `event: content_block_stop\ndata: ${JSON.stringify({
+              type: "content_block_stop",
+              index: 0,
+            })}\n\n`
+          );
+          res.write(
+            `event: message_delta\ndata: ${JSON.stringify({
+              type: "message_delta",
+              delta: { stop_reason: "end_turn", stop_sequence: null },
+              usage: { output_tokens: 2 },
+            })}\n\n`
+          );
+          res.end(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "msg_mock",
+            type: "message",
+            role: "assistant",
+            model: "claude-mock",
+            content: [{ type: "text", text: "OpenAI reply from Anthropic upstream" }],
+            stop_reason: "end_turn",
+            stop_sequence: null,
+            usage: { input_tokens: 8, output_tokens: 5 },
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+    const upstreamAddr = mockUpstream.address();
+    assert.ok(upstreamAddr && typeof upstreamAddr !== "string");
+    const upstreamBase = `http://127.0.0.1:${upstreamAddr.port}`;
+
+    const cfg = loadConfig({
+      GATEWAY_API_KEY: "gw-secret",
+      DEFAULT_PROVIDER: "kilo",
+      KILO_BASE_URL: `${upstreamBase}/openai`,
+      KILO_API_KEY: "kilo-key",
+      ANTHROPIC_BASE_URL: `${upstreamBase}/anthropic`,
+      ANTHROPIC_API_KEY: "ant-key",
+    });
+
+    const app = createApp(cfg, { startModelCache: false });
+    const gwServer = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+
+    try {
+      const gwAddr = gwServer.address();
+      assert.ok(gwAddr && typeof gwAddr !== "string");
+      const gwUrl = `http://127.0.0.1:${gwAddr.port}`;
+
+      // 1. Anthropic-style request -> OpenAI endpoint (/v1/chat/completions) -> Anthropic-style response
+      const anthOnOpenAIEndpoint = await fetch(`${gwUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": "gw-secret" },
+        body: JSON.stringify({
+          model: "kilo-auto/free",
+          max_tokens: 128,
+          system: "Speak Anthropic",
+          stop_sequences: ["DONE"],
+          messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+        }),
+      });
+      assert.equal(anthOnOpenAIEndpoint.status, 200);
+      const anthJson = (await anthOnOpenAIEndpoint.json()) as {
+        type: string;
+        role: string;
+        content: Array<{ type: string; text: string }>;
+        stop_reason: string;
+      };
+      assert.equal(anthJson.type, "message");
+      assert.equal(anthJson.content[0]?.text, "Anthropic reply from OpenAI upstream");
+      assert.equal(receivedUpstream[0]?.path, "/openai/chat/completions");
+      assert.equal(
+        (receivedUpstream[0]?.body.messages as Array<{ role: string }>)[0]?.role,
+        "system"
+      );
+
+      // 2. Anthropic-style streaming request -> OpenAI endpoint (/v1/chat/completions) -> Anthropic SSE
+      const anthStreamRes = await fetch(`${gwUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer gw-secret" },
+        body: JSON.stringify({
+          model: "kilo-auto/free",
+          max_tokens: 64,
+          system: "Stream Anthropic",
+          stream: true,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      const anthSseText = await anthStreamRes.text();
+      assert.ok(anthSseText.includes("event: message_start"));
+      assert.ok(anthSseText.includes("Hello Anthropic!"));
+      assert.ok(anthSseText.includes("event: message_stop"));
+
+      // 3. OpenAI-style request -> Anthropic endpoint (/v1/messages) -> OpenAI-style response
+      const openAIOnAnthEndpoint = await fetch(`${gwUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer gw-secret",
+          "x-provider": "anthropic",
+        },
+        body: JSON.stringify({
+          model: "claude-mock",
+          messages: [
+            { role: "system", content: "Speak OpenAI" },
+            { role: "user", content: "hi" },
+          ],
+          response_format: { type: "json_object" },
+        }),
+      });
+      assert.equal(openAIOnAnthEndpoint.status, 200);
+      const openaiJson = (await openAIOnAnthEndpoint.json()) as {
+        object: string;
+        choices: Array<{ message: { content: string } }>;
+      };
+      assert.equal(openaiJson.object, "chat.completion");
+      assert.equal(
+        openaiJson.choices[0]?.message.content,
+        "OpenAI reply from Anthropic upstream"
+      );
+      assert.equal(receivedUpstream[2]?.path, "/anthropic/v1/messages");
+      assert.ok(typeof receivedUpstream[2]?.body.system === "string");
+
+      // 4. OpenAI-style streaming request -> Anthropic endpoint (/v1/messages) -> OpenAI SSE
+      const openaiStreamRes = await fetch(`${gwUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          Authorization: "Bearer gw-secret",
+          "x-provider": "anthropic",
+        },
+        body: JSON.stringify({
+          model: "claude-mock",
+          stream: true,
+          messages: [
+            { role: "system", content: "Stream OpenAI" },
+            { role: "user", content: "hi" },
+          ],
+        }),
+      });
+      const openaiSseText = await openaiStreamRes.text();
+      assert.ok(openaiSseText.includes("chat.completion.chunk"));
+      assert.ok(openaiSseText.includes("Hello OpenAI!"));
+      assert.ok(openaiSseText.includes("data: [DONE]"));
+    } finally {
+      gwServer.close();
+      mockUpstream.close();
+    }
   });
 });
