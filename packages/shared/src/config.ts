@@ -180,7 +180,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
 
   return {
     port: Number(env.PORT || 8787),
-    host: env.HOST || "127.0.0.1",
+    host: env.HOST?.trim() || (env.RENDER ? "0.0.0.0" : "127.0.0.1"),
     corsOrigin: env.CORS_ORIGIN?.trim() || "",
     gatewayApiKey: singleKey,
     gatewayApiKeys,

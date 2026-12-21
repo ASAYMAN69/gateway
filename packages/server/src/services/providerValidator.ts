@@ -29,6 +29,33 @@ export function isValidHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export interface ProbeModelEntry {
+  id?: string;
+  isFree?: boolean;
+}
+
+export function selectProbeModel(
+  models: ProbeModelEntry[],
+  providerId: ProviderId,
+  credential: string,
+  defaultModel: string
+): string {
+  const fallback = providerId === "kilo" ? defaultModel : "default";
+  if (credential === "anonymous") {
+    const freeModel = models.find(
+      (m) =>
+        m.isFree === true ||
+        m.id === defaultModel ||
+        Boolean(m.id && (m.id.endsWith(":free") || m.id.endsWith("-free")))
+    );
+    if (freeModel?.id) return freeModel.id;
+    return fallback;
+  }
+
+  const exactDefault = models.find((m) => m.id === defaultModel)?.id;
+  return exactDefault || models[0]?.id || fallback;
+}
+
 export async function defaultProbeProviderCredential(
   provider: ProviderConfig,
   credential: string,
@@ -129,9 +156,10 @@ export async function defaultProbeProviderCredential(
 
   let probeModel = provider.id === "kilo" ? defaultModel : "default";
   try {
-    const body = (await modelsRes.json()) as { data?: Array<{ id?: string }> };
-    const firstId = body?.data?.[0]?.id;
-    if (firstId) probeModel = firstId;
+    const body = (await modelsRes.json()) as { data?: ProbeModelEntry[] };
+    if (Array.isArray(body?.data)) {
+      probeModel = selectProbeModel(body.data, provider.id, credential, defaultModel);
+    }
   } catch {
     // Non-JSON /models body still leaves server reachable; proceed with fallback model ID
   }
