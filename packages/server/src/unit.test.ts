@@ -17,7 +17,11 @@ import {
 } from "@gateway/shared";
 import { createApp } from "./app.js";
 import { DEFAULT_MODEL_REFRESH_INTERVAL_MS, ModelCache } from "./services/modelCache.js";
-import { validateAllProviders } from "./services/providerValidator.js";
+import {
+  defaultProbeProviderCredential,
+  selectProbeModel,
+  validateAllProviders,
+} from "./services/providerValidator.js";
 import { UsageTracker } from "./services/usageTracker.js";
 
 describe("gateway config and routing", () => {
@@ -1057,6 +1061,70 @@ describe("HTTP endpoints (offline)", () => {
     } finally {
       gwServer.close();
       mockUpstream.close();
+    }
+  });
+
+  it("selects free models when probing anonymously and binds 0.0.0.0 on Render", async () => {
+    const renderCfg = loadConfig({ RENDER: "true" });
+    assert.equal(renderCfg.host, "0.0.0.0");
+    assert.equal(loadConfig({}).host, "127.0.0.1");
+
+    assert.equal(
+      selectProbeModel(
+        [
+          { id: "kilo-auto/efficient", isFree: false },
+          { id: "kilo-auto/free", isFree: true },
+        ],
+        "kilo",
+        "anonymous",
+        "kilo-auto/free"
+      ),
+      "kilo-auto/free"
+    );
+
+    const mockKilo = http.createServer(async (req, res) => {
+      if (req.url === "/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            data: [
+              { id: "kilo-auto/efficient", isFree: false },
+              { id: "kilo-auto/free", isFree: true },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === "/chat/completions") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model?: string };
+        if (body.model === "kilo-auto/efficient") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { code: "PAID_MODEL_AUTH_REQUIRED" } }));
+          return;
+        }
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Input required: specify messages" } }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => mockKilo.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = mockKilo.address();
+      assert.ok(addr && typeof addr !== "string");
+      const cfg = loadConfig({ KILO_BASE_URL: `http://127.0.0.1:${addr.port}` });
+      const outcome = await defaultProbeProviderCredential(
+        cfg.providers.kilo,
+        "anonymous",
+        "kilo-auto/free"
+      );
+      assert.equal(outcome.reachable, true);
+      assert.equal(outcome.authenticated, true);
+    } finally {
+      mockKilo.close();
     }
   });
 });
