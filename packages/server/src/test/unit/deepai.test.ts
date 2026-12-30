@@ -44,4 +44,3 @@ describe("TOS_WARN toggle", () => {
     assert.equal(tosWarnEnabled(), false);
   });
 });
-EOF

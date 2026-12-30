@@ -58,4 +58,3 @@ export async function executeDeepAICandidate(input: DeepAIExecInput): Promise<Ex
     return { kind: "error", error: err };
   }
 }
-EOF

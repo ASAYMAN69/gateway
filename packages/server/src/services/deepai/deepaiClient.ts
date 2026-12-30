@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { ProviderConfig } from "@gateway/shared";
 
 export type DeepAIChatRequest = {
@@ -22,8 +23,8 @@ export async function deepaiChat(
   form.append("sandbox_enabled", "false");
   form.append("chatHistory", JSON.stringify(req.messages));
   form.append("model", req.model || "standard");
-  form.append("session_uuid", crypto.randomUUID());
-  form.append("sensitivity_request_id", crypto.randomUUID());
+  form.append("session_uuid", randomUUID());
+  form.append("sensitivity_request_id", randomUUID());
   form.append("tool_activity_support", "1");
   form.append("thinking_image_tool_support", "1");
   form.append("hacker_is_stinky", "very_stinky");
@@ -60,4 +61,3 @@ export async function deepaiChat(
   }
   return { text };
 }
-EOF
