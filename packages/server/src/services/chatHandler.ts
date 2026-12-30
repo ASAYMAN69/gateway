@@ -18,6 +18,7 @@ import { initSSE } from "../chat/stream/sseWriter.js";
 import { prepareTargetAndGate, type FailoverCandidate } from "../chat/runtime/resolveTargetAndGate.js";
 import { executeAnthropicCandidate } from "../chat/executors/anthropicExecutor.js";
 import { executeOpenAICompatCandidate } from "../chat/executors/openaiExecutor.js";
+import { executeDeepAICandidate } from "../chat/executors/deepaiExecutor.js";
 
 export { initSSE, isStreamOptionsUnsupported, createOpenAIStreamWithUsage, detectRequestFormat };
 
@@ -82,7 +83,19 @@ export async function handleUnifiedChat(
       const { provider, model } = candidates[i];
 
       const outcome =
-        provider.type === "anthropic"
+        provider.id === "deepai"
+          ? await executeDeepAICandidate({
+              res,
+              format,
+              rawBody,
+              requestedModel,
+              provider,
+              model,
+              isStream: Boolean(rawBody.stream),
+              usageTracker,
+              signal,
+            })
+          : provider.type === "anthropic"
           ? await executeAnthropicCandidate({
               res,
               format,

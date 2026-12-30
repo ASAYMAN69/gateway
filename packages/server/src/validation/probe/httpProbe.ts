@@ -53,6 +53,12 @@ export async function defaultProbeProviderCredential(
   credential: string,
   defaultModel: string
 ): Promise<ProbeOutcome> {
+  if (provider.id === "deepai") {
+    if (!provider.apiKey) {
+      return { reachable: false, authenticated: false, reason: "Missing DeepAI API key" };
+    }
+    return { reachable: true, authenticated: true, reason: "DeepAI key present" };
+  }
   if (provider.type === "anthropic") {
     return probeAnthropicModels(provider, credential);
   }
