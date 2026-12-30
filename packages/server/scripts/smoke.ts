@@ -5,8 +5,10 @@ import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 import OpenAI from "openai";
 import { loadConfig } from "@gateway/shared";
-import { createApp } from "./app.js";
+import { createApp } from "../src/app.js";
 
+// NOTE: Relocated from packages/server/src/test.ts. Behavior preserved, including the
+// same .env lookup path (<repo root>/.env via src/../../../.env from the original file).
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
 

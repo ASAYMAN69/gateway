@@ -3,7 +3,6 @@ import type { GatewayConfig, ProviderId, ProviderValidationResult } from "@gatew
 import {
   buildAuthKeyStore,
   createAuthMiddleware,
-  isGatewayAuthorized,
   type AuthKeyStore,
 } from "./middleware/auth.js";
 import { createAnthropicRouter } from "./routes/anthropic.js";
@@ -15,6 +14,8 @@ import {
   type ProviderCredentialProbe,
 } from "./services/providerValidator.js";
 import { UsageTracker } from "./services/usageTracker.js";
+import { healthHandler, type HealthHandlerOptions } from "./health/healthHandler.js";
+import { revalidateProviders, type RevalidateHandlerDeps } from "./admin/revalidate.js";
 
 export interface CreateAppOptions {
   modelCache?: ModelCache;
@@ -70,74 +71,17 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     });
   }
 
-  const healthHandler = (req: Request, res: Response) => {
-    const queueSnapshot = validationQueue?.getSnapshot();
-    const uptimeSeconds = Math.floor((Date.now() - startedAtMs) / 1000);
-    const queuesSummary = queueSnapshot
-      ? {
-          running: queueSnapshot.running,
-          concurrency: queueSnapshot.concurrency,
-          total: queueSnapshot.total,
-          verified: queueSnapshot.verifiedCount,
-          stale: queueSnapshot.staleCount,
-          pending: queueSnapshot.pendingCount,
-        }
-      : {
-          running: false,
-          concurrency: 0,
-          total: Object.keys(config.providers).length,
-          verified: Array.from(validationResults.values()).filter((v) => v.active).length,
-          stale: Array.from(validationResults.values()).filter((v) => !v.active).length,
-          pending: 0,
-        };
-
-    // Unauthenticated callers only receive safe liveness + queue counts (no secrets or upstream URLs)
-    if (!isGatewayAuthorized(req, authKeyStore)) {
-      res.json({
-        status: "ok",
-        uptimeSeconds,
-        queues: queuesSummary,
-      });
-      return;
-    }
-
-    const providers = Object.values(config.providers).map((p) => {
-      const validation = validationResults.get(p.id);
-      return {
-        id: p.id,
-        type: p.type,
-        baseURL: p.baseURL,
-        configured: Boolean(p.apiKey || p.anonymousFallback),
-        ...(validation
-          ? {
-              active: validation.active,
-              status: validation.status,
-              authMode: validation.authMode,
-              reason: validation.reason,
-              checkedAt: validation.checkedAt,
-            }
-          : {}),
-      };
-    });
-
-    res.json({
-      status: "ok",
-      uptimeSeconds,
-      defaultProvider: config.defaultProvider,
-      queues: queuesSummary,
-      ...(queueSnapshot
-        ? {
-            verifiedQueue: queueSnapshot.verified,
-            staleQueue: queueSnapshot.stale,
-          }
-        : {}),
-      providers,
-    });
+  const healthOptions: HealthHandlerOptions = {
+    config,
+    startedAtMs,
+    validationQueue,
+    validationResults,
+    authKeyStore,
   };
 
   // Unauthenticated liveness & health-check endpoints for PaaS / load balancers
-  app.get("/health", healthHandler);
-  app.get("/healthz", healthHandler);
+  app.get("/health", (req: Request, res: Response) => healthHandler(req, res, healthOptions));
+  app.get("/healthz", (req: Request, res: Response) => healthHandler(req, res, healthOptions));
 
   // Enforce pre-loaded in-memory .env API key across every other endpoint & unknown path
   const auth = createAuthMiddleware(authKeyStore);
@@ -182,27 +126,18 @@ export function createApp(config: GatewayConfig, options?: CreateAppOptions): Ex
     res.json(usageTracker.getSnapshot());
   });
 
-  app.post("/admin/revalidate", async (_req, res) => {
-    const queue =
-      validationQueue ??
-      new ProviderValidationQueue(config, {
-        probe: options?.probe,
-      });
-    await queue.start();
-    if (validationResults !== queue.resultsMap) {
-      validationResults.clear();
-      for (const [id, result] of queue.resultsMap.entries()) {
-        validationResults.set(id, result);
-      }
-    }
-    modelCache.setValidationResults(validationResults);
-    await modelCache.refreshAll({ force: true });
-    res.json({
-      status: "revalidated",
-      queues: queue.getSnapshot(),
-      providers: Array.from(validationResults.values()),
-    });
-  });
+  const revalidateDeps: RevalidateHandlerDeps = {
+    config,
+    validationQueue,
+    validationResults,
+    probe: options?.probe,
+    modelCache,
+    usageTracker,
+  };
+
+  app.post("/admin/revalidate", (_req, res) =>
+    revalidateProviders(_req, res, revalidateDeps)
+  );
 
   app.use("/v1", modelsRouter, openaiRouter, anthropicRouter);
   app.use("/openai/v1", modelsRouter, openaiRouter);
