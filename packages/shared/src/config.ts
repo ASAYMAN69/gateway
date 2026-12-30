@@ -16,7 +16,8 @@ export type CoreProviderId =
   | "cline"
   | "zoocode"
   | "hf"
-  | "freebuff";
+  | "freebuff"
+  | "deepai";
 
 export type ProviderId = CoreProviderId | (string & {});
 
@@ -201,6 +202,14 @@ const PROVIDER_SPECS: ProviderSpec[] = [
       "X-Title": "Unified LLM Gateway",
       "User-Agent": "Freebuff/1.0.0",
     },
+  },
+  {
+    id: "deepai",
+    name: "DeepAI",
+    type: "openai-compatible",
+    urlEnvKeys: ["DEEPAI_BASE_URL", "DEEPAI_API_URL"],
+    keyEnvKeys: ["DEEPAI_API_KEY"],
+    defaultUrl: "https://api.deepai.org",
   },
 ];
 

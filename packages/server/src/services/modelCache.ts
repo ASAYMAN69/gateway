@@ -53,6 +53,9 @@ export async function defaultFetchProviderModels(
   provider: ProviderConfig,
   validationResults?: Map<ProviderId, ProviderValidationResult>
 ): Promise<CachedModel[]> {
+  if (provider.id === "deepai") {
+    return [{ provider: provider.id, subProvider: null, id: "standard", name: "standard", fullId: "deepai/standard", created: 0, ownedBy: provider.id, contextLength: null, maxOutputTokens: null }];
+  }
   if (provider.type === "anthropic") {
     const client = createAnthropicClient(provider, validationResults);
     const models: CachedModel[] = [];
