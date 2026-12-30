@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 
-export function toOpenAIChatCompletion(text: string, model: string) {
+import type { ChatCompletion } from "openai/resources/chat/completions/completions";
+
+export function toOpenAIChatCompletion(text: string, model: string): ChatCompletion {
   return {
     id: `chatcmpl-${randomUUID()}`,
     object: "chat.completion",
@@ -10,7 +12,7 @@ export function toOpenAIChatCompletion(text: string, model: string) {
       {
         index: 0,
         message: { role: "assistant", content: text },
-        finish_reason: "stop",
+        finish_reason: "stop" as const,
         logprobs: null,
       },
     ],
