@@ -11,7 +11,7 @@ export function toOpenAIChatCompletion(text: string, model: string): ChatComplet
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: text },
+        message: { role: "assistant", content: text, refusal: null },
         finish_reason: "stop" as const,
         logprobs: null,
       },
