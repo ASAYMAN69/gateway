@@ -17,7 +17,8 @@ export type CoreProviderId =
   | "zoocode"
   | "hf"
   | "freebuff"
-  | "deepai";
+  | "deepai"
+  | "ollama";
 
 export type ProviderId = CoreProviderId | (string & {});
 
@@ -249,7 +250,11 @@ function normalizeBaseUrl(raw: string, providerId: ProviderId, type: ProviderTyp
   if (type === "anthropic") {
     clean = clean.replace(/\/v1\/messages$/, "").replace(/\/v1$/, "");
   }
-  if (providerId === "agentrouter" && clean && !clean.endsWith("/v1")) {
+  if (
+    (providerId === "agentrouter" || providerId === "ollama" || providerId.startsWith("ollama-")) &&
+    clean &&
+    !clean.endsWith("/v1")
+  ) {
     try {
       const parsed = new URL(clean);
       if (parsed.pathname === "" || parsed.pathname === "/") {
@@ -306,6 +311,30 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
         : {}),
     };
   }
+
+  // Env-driven Ollama instances: comma-separated OLLAMA_BASE_URLS creates one
+  // keyless openai-compatible provider per URL (ollama, ollama-2, ...).
+  // Unset/empty creates none, leaving behavior identical to before.
+  const ollamaUrls = Array.from(
+    new Set(
+      (env.OLLAMA_BASE_URLS || "")
+        .split(",")
+        .map((u) => u.trim())
+        .filter(Boolean)
+    )
+  );
+  const ollamaApiKey = env.OLLAMA_API_KEY?.trim() || "";
+  ollamaUrls.forEach((rawUrl, index) => {
+    const id = index === 0 ? "ollama" : `ollama-${index + 1}`;
+    providers[id] = {
+      id,
+      name: index === 0 ? "Ollama" : `Ollama ${index + 1}`,
+      type: "openai-compatible",
+      baseURL: normalizeBaseUrl(rawUrl, id, "openai-compatible"),
+      apiKey: ollamaApiKey,
+      anonymousFallback: true,
+    };
+  });
 
   const singleKey = env.GATEWAY_API_KEY?.trim() || "";
   const extraKeys = (env.GATEWAY_API_KEYS || "")
