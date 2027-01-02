@@ -52,7 +52,10 @@ export function resolveTarget(
       const isKiloOpenRouterFree =
         prefix === "openrouter" && rest === "free" && config.defaultProvider === "kilo";
       // Avoid hijacking Kilo model IDs like "openrouter/free"
-      if (!isKiloOpenRouterFree && (prefix === "kilo" || Boolean(providerCfg.apiKey))) {
+      if (
+        !isKiloOpenRouterFree &&
+        (prefix === "kilo" || Boolean(providerCfg.apiKey) || Boolean(providerCfg.anonymousFallback))
+      ) {
         return { provider: providerCfg, model: rest, pinned: true };
       }
     }

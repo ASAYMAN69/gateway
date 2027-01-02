@@ -145,13 +145,27 @@ async function probeOpenAICompatible(
   }
 
   let probeModel = provider.id === "kilo" ? defaultModel : "default";
+  let modelEntries: ProbeModelEntry[] | undefined;
   try {
     const body = (await modelsRes.json()) as { data?: ProbeModelEntry[] };
     if (Array.isArray(body?.data)) {
+      modelEntries = body.data;
       probeModel = selectProbeModel(body.data, provider.id, credential, defaultModel);
     }
   } catch {
     // Non-JSON /models body still leaves server reachable; proceed with fallback model ID
+  }
+
+  // Keyless Ollama instances: a non-empty /v1/models list is sufficient.
+  // Skip the empty-chat inference probe (slow model loads on third-party hosts).
+  if (provider.id === "ollama" || provider.id.startsWith("ollama-")) {
+    return modelEntries && modelEntries.length > 0
+      ? { reachable: true, authenticated: true, reason: "Authenticated via /models (keyless)" }
+      : {
+          reachable: true,
+          authenticated: false,
+          reason: "Ollama /models returned no models",
+        };
   }
 
   // 2) Verify auth on /chat/completions with an empty messages array (0 inference tokens)
