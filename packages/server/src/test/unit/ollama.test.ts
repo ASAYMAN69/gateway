@@ -15,4 +15,3 @@ describe("ollama env", () => {
     assert.equal(cfg.providers["ollama-1"].baseURL, "http://1.2.3.4:50000/v1");
   });
 });
-EOF
