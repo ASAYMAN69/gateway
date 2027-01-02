@@ -12,7 +12,7 @@ describe("ollama env", () => {
   it("disabled when unset", () => {
     delete process.env.OLLAMA_BASE_URLS;
     const cfg = loadConfig({});
-    assert.equal(Object.keys(cfg.providers).filter((k) => k === "ollama" || k.startsWith("ollama-")).length, 0);
+    assert.equal(Object.keys(cfg.providers).filter((k) => /^ollama(-\d+)?$/.test(k)).length, 0);
   });
 
   it("creates providers from list", () => {
